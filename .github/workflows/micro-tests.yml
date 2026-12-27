@@ -1,0 +1,29 @@
+---
+name: Micro - tests
+
+on:
+  push:
+    branches:
+      - dorian/micro-host
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: micro-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      use_self_hosted: false
+      build_only: true
+      build_tests: true
+      release_commit: ${{ github.sha }}
+      # Explicitly not a release: nothing is signed or published.
+      release_version: '0.0.1'
+      release_artifact_retention_days: 14
+      symbol_product_name: Vibepollo
+      symbol_release_prefix: polo

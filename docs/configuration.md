@@ -1170,6 +1170,82 @@ dualsense_haptics_gain = 1.5
     </tr>
 </table>
 
+### stream_mic
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Accepts the microphone of a compatible client and exposes it as a virtual microphone. The signed Steam
+            Streaming Microphone driver is installed automatically when Steam is present and
+            [install_steam_audio_drivers](#install_steam_audio_drivers) is enabled. VB-CABLE is used otherwise. The
+            client needs an input permission and an encrypted control stream.
+            @note{This option is only supported on Windows.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            stream_mic = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### mic_set_default
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Makes the virtual microphone the default recording device while a client is using it, then restores the
+            previous one.
+            @note{This option is only supported on Windows.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            mic_set_default = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### mic_sink
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Name of the playback side of the virtual microphone. Leave empty to detect it.
+            @note{This option is only supported on Windows.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            (empty)
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            mic_sink = VB-Audio Virtual Cable
+            @endcode</td>
+    </tr>
+</table>
+
 ### stream_audio
 
 <table>

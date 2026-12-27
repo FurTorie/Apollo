@@ -20,6 +20,7 @@
 #include <thread>
 
 // local includes
+#include "client_microphone.h"
 #include "confighttp.h"
 #include "entry_handler.h"
 #include "globals.h"
@@ -751,6 +752,11 @@ int main(int argc, char *argv[]) {
   if (!platf_deinit_guard) {
     BOOST_LOG(error) << "Platform failed to initialize"sv;
   }
+
+  client_microphone::start();
+  auto client_microphone_guard = util::fail_guard([]() {
+    client_microphone::stop();
+  });
 
 #ifdef _WIN32
   display_helper_integration::start_orphan_recovery_monitor();

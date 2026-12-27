@@ -40,6 +40,7 @@ extern "C" {
 }
 
 // local includes
+#include "client_microphone.h"
 #include "config.h"
 #include "control_peer_timeout.h"
 #include "crypto.h"
@@ -117,6 +118,7 @@ extern "C" {
 #define IDX_SET_ADAPTIVE_TRIGGERS 18
 #define IDX_STEAM_HAPTIC 19
 #define IDX_STEAM_SETTINGS 20
+#define IDX_CLIENT_MICROPHONE 21
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -140,6 +142,7 @@ static const short packetTypes[] = {
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   STEAM_HAPTIC_PACKET_TYPE,  // 0x5504: Steam Controller haptic report (Vibepollo protocol extension)
   STEAM_SETTINGS_PACKET_TYPE,  // 0x5505: Steam Controller settings write (Vibepollo protocol extension)
+  0x3003,  // Client microphone audio (Apollo protocol extension)
 };
 
 namespace asio = boost::asio;
@@ -1931,6 +1934,15 @@ namespace stream {
         BOOST_LOG(debug) << "Permission Clipboard Set deined for [" << session->device_name << "]";
         return;
       }
+    });
+
+    server->map(packetTypes[IDX_CLIENT_MICROPHONE], [](session_t *session, const std::string_view &payload) {
+      // Never accept a voice that travelled in the clear, and treat speaking
+      // into the host like any other input: a view-only client can't do it.
+      if (!(session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) || !(session->permission & crypto::PERM::_all_inputs)) {
+        return;
+      }
+      client_microphone::on_packet(session, payload);
     });
 
     server->map(packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST], [server](session_t *session, const std::string_view &payload) {
@@ -4058,6 +4070,8 @@ namespace stream {
           BOOST_LOG(debug) << "Waiting for " << name << " to end...";
         }
       );
+      client_microphone::on_session_end(&session);
+
       // Watchdog coverage ends with the thread joins, which are the unbounded and
       // unrecoverable part. Everything below waits on the process-wide lifecycle
       // gate, which other threads legitimately hold for much longer than

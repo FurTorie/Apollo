@@ -3,7 +3,9 @@
  * @brief Audio device boundary, independent of video and host services.
  */
 #pragma once
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -82,5 +84,61 @@ namespace platf {
 
     virtual ~audio_control_t() = default;
   };
+
+  /**
+   * @brief Playback side of a virtual microphone fed by the streaming client.
+   */
+  class client_microphone_sink_t {
+  public:
+    /// Fills exactly `frames` mono samples at 48 kHz.
+    using pull_t = std::function<void(float *output, std::size_t frames)>;
+
+    virtual ~client_microphone_sink_t() = default;
+
+    /**
+     * @brief Wait (at most about 100 ms) for the device and play what it needs.
+     * @return `false` once the device is gone and must be reopened.
+     */
+    virtual bool render(const pull_t &pull) = 0;
+  };
+
+#ifdef _WIN32
+  /**
+   * @brief Restore default microphones left changed by an interrupted session.
+   */
+  void restore_client_microphone_defaults();
+
+  /**
+   * @brief Find a virtual microphone, installing Steam's driver if allowed. May take seconds.
+   * @param sink Configured playback device, or empty to detect one.
+   */
+  void prepare_client_microphone(const std::string &sink, bool install_driver);
+
+  /**
+   * @brief Result of the last preparation. Never blocks.
+   */
+  bool client_microphone_available();
+
+  /**
+   * @brief Open the virtual microphone. Must be used and destroyed on the calling thread.
+   * @param sink Configured playback device, or empty to detect one.
+   * @param set_default Make it the default microphone until the returned object is destroyed.
+   */
+  std::unique_ptr<client_microphone_sink_t> open_client_microphone(const std::string &sink, bool set_default);
+#else
+  inline void restore_client_microphone_defaults() {
+  }
+
+  inline void prepare_client_microphone([[maybe_unused]] const std::string &sink, [[maybe_unused]] bool install_driver) {
+  }
+
+  inline bool client_microphone_available() {
+    return false;
+  }
+
+  inline std::unique_ptr<client_microphone_sink_t> open_client_microphone([[maybe_unused]] const std::string &sink, [[maybe_unused]] bool set_default) {
+    return nullptr;
+  }
+#endif
 
 }  // namespace platf
