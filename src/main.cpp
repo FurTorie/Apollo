@@ -20,6 +20,7 @@
 #include <thread>
 
 // local includes
+#include "client_camera.h"
 #include "client_microphone.h"
 #include "confighttp.h"
 #include "entry_handler.h"
@@ -756,6 +757,10 @@ int main(int argc, char *argv[]) {
   client_microphone::start();
   auto client_microphone_guard = util::fail_guard([]() {
     client_microphone::stop();
+  });
+  client_camera::start();
+  auto client_camera_guard = util::fail_guard([]() {
+    client_camera::stop();
   });
 
 #ifdef _WIN32

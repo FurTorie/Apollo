@@ -116,6 +116,15 @@ if (TARGET sunshine_display_helper)
 endif()
 install(FILES "${CMAKE_BINARY_DIR}/uninstall.exe" DESTINATION "." COMPONENT application)
 
+# Virtual camera, built with MSVC by tools/client_camera/build.cmd
+set(SUNSHINE_CLIENT_CAMERA_DLL "" CACHE FILEPATH "Prebuilt vibepollo_camera.dll; empty leaves the client camera out")
+if(SUNSHINE_CLIENT_CAMERA_DLL)
+    if(NOT EXISTS "${SUNSHINE_CLIENT_CAMERA_DLL}")
+        message(FATAL_ERROR "SUNSHINE_CLIENT_CAMERA_DLL does not exist: ${SUNSHINE_CLIENT_CAMERA_DLL}")
+    endif()
+    install(FILES "${SUNSHINE_CLIENT_CAMERA_DLL}" DESTINATION "tools" COMPONENT application)
+endif()
+
 # Drivers (SudoVDA virtual display)
 set(SUDOVDA_SOURCE_DIR "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/drivers/sudovda")
 set(SUDOVDA_DRIVER_FILES

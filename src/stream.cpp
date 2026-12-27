@@ -40,6 +40,7 @@ extern "C" {
 }
 
 // local includes
+#include "client_camera.h"
 #include "client_microphone.h"
 #include "config.h"
 #include "control_peer_timeout.h"
@@ -751,6 +752,7 @@ namespace stream {
     } control;
 
     std::uint32_t launch_session_id;
+    crypto::aes_t camera_key;
     std::mutex metadata_mutex;
     std::string device_name;
     std::string history_device_name;
@@ -4093,6 +4095,7 @@ namespace stream {
         }
       );
       client_microphone::on_session_end(&session);
+      client_camera::remove_session(&session);
 
       // Watchdog coverage ends with the thread joins, which are the unbounded and
       // unrecoverable part. Everything below waits on the process-wide lifecycle
@@ -4306,6 +4309,11 @@ namespace stream {
       session.videoThread = std::thread {videoThread, &session};
 
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
+
+      // Showing a picture on the host counts as input: a view-only client can't do it.
+      if (!!(session.permission & crypto::PERM::_all_inputs)) {
+        client_camera::add_session(&session, session.camera_key);
+      }
 
       // Record session in persistent history
       {
@@ -4605,6 +4613,7 @@ namespace stream {
       }
 #endif
 
+      session->camera_key = launch_session.gcm_key;
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback, platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY, false);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);

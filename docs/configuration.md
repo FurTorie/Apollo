@@ -1170,6 +1170,31 @@ dualsense_haptics_gain = 1.5
     </tr>
 </table>
 
+### stream_camera
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Accepts the camera of a compatible client and exposes it as a webcam named Artemis. Requires Windows 11, an
+            input permission for the client, and TCP port 48002 (base port + 13). Takes effect after a restart.
+            @note{This option is only supported on Windows.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            stream_camera = disabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### stream_mic
 
 <table>

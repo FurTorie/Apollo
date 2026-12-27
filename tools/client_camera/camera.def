@@ -1,0 +1,9 @@
+LIBRARY vibepollo_camera
+EXPORTS
+  DllGetClassObject PRIVATE
+  DllCanUnloadNow PRIVATE
+  DllRegisterServer PRIVATE
+  DllUnregisterServer PRIVATE
+  client_camera_open
+  client_camera_submit
+  client_camera_close

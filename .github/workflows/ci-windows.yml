@@ -660,6 +660,10 @@ jobs:
             Remove-Item Env:DAILY_GAMEPAD_PFX_BASE64, Env:DAILY_GAMEPAD_PFX_PASSWORD -ErrorAction SilentlyContinue
           }
 
+      - name: Build client camera library
+        shell: cmd
+        run: call tools\client_camera\build.cmd "%WEBRTC_VS_PATH%" "%RUNNER_TEMP%\client-camera"
+
       - name: Restore compiler cache
         if: inputs.compiler_cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
@@ -761,6 +765,7 @@ jobs:
             -DSUNSHINE_DOTNET_EXECUTABLE="${DOTNET_PATH}" \
             -DSUNSHINE_NPM_EXECUTABLE="${NPM_PATH}" \
             -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_CLIENT_CAMERA_DLL="$(cygpath -m "${RUNNER_TEMP}")/client-camera/vibepollo_camera.dll" \
             -DSUNSHINE_PUBLISHER_NAME="${GITHUB_REPOSITORY_OWNER}" \
             -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Nonary/Vibepollo" \
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Nonary/Vibepollo/issues" \

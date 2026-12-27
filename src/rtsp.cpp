@@ -34,6 +34,7 @@ extern "C" {
 
 // local includes
 #include "app_audio_termination.h"
+#include "client_camera.h"
 #include "client_microphone.h"
 #include "config.h"
 #include "host_stream_control.h"
@@ -2143,7 +2144,7 @@ namespace rtsp_stream {
     }
 
     // Tell the client about our supported features
-    ss << "a=x-ss-general.featureFlags:" << (uint32_t) (platf::get_capabilities() | platf::platform_caps::video_pause | (client_microphone::supported() ? platf::platform_caps::client_microphone : 0)) << std::endl;
+    ss << "a=x-ss-general.featureFlags:" << (uint32_t) (platf::get_capabilities() | platf::platform_caps::video_pause | (client_microphone::supported() ? platf::platform_caps::client_microphone : 0) | (client_camera::supported() ? platf::platform_caps::client_camera : 0)) << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;

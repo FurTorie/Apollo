@@ -718,6 +718,8 @@
     "high_resolution_scrolling_desc": "Lorsque cette option est activée, Vibepollo passera par les événements de défilement haute résolution des clients Moonlight. Cela peut être utile pour désactiver pour les anciennes applications qui font défiler trop vite avec des événements de défilement haute résolution.",
     "install_steam_audio_drivers": "Installer les pilotes audio Steam",
     "install_steam_audio_drivers_desc": "Si Steam est installé, cela installera automatiquement le pilote Steam Streaming Speakers pour prendre en charge le son surround 5.1/7.1 et rendre muet l'audio de l'hôte.",
+    "stream_camera": "Caméra du client",
+    "stream_camera_desc": "Accepte la caméra d'un client compatible et l'expose comme webcam nommée Artemis. Nécessite Windows 11. Pris en compte après un redémarrage.",
     "stream_mic": "Micro du client",
     "stream_mic_desc": "Accepte le micro d'un client compatible et l'expose comme micro virtuel sur ce PC. Le pilote signé Steam Streaming Microphone est installé automatiquement si Steam est présent.",
     "mic_auto_gain": "Volume automatique du micro",

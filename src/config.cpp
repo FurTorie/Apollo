@@ -2153,6 +2153,7 @@ namespace config {
     bool_f(vars, "high_quality_audio", audio.high_quality_audio);
     bool_f(vars, "audio_sink_capture_only", audio.sink_capture_only);
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
+    bool_f(vars, "stream_camera", audio.stream_camera);
     bool_f(vars, "stream_mic", audio.stream_mic);
     bool_f(vars, "mic_auto_gain", audio.mic_auto_gain);
     bool_f(vars, "mic_set_default", audio.mic_set_default);
