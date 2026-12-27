@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -30,6 +31,10 @@ using Microsoft::WRL::ComPtr;
 STDAPI DllRegisterServer();
 STDAPI DllUnregisterServer();
 
+namespace {
+  std::atomic<int> registered {0};
+}
+
 struct client_camera_t {
   ~client_camera_t() {
     if (camera_) {
@@ -37,7 +42,9 @@ struct client_camera_t {
       camera_->Shutdown();
       camera_.Reset();
       // Leaves nothing behind if the host gets uninstalled. Opening registers again.
-      DllUnregisterServer();
+      if (--registered == 0) {
+        DllUnregisterServer();
+      }
     }
     decoder_.Reset();
     if (shared_) {
@@ -46,20 +53,29 @@ struct client_camera_t {
     if (mapping_) {
       CloseHandle(mapping_);
     }
+    if (usage_) {
+      UnmapViewOfFile(usage_);
+    }
+    if (usage_mapping_) {
+      CloseHandle(usage_mapping_);
+    }
     if (started_) {
       MFShutdown();
     }
-    if (com_) {
-      CoUninitialize();
-    }
   }
 
-  HRESULT open(std::uint32_t flags) {
-    com_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+  HRESULT open(std::uint32_t flags, std::uint32_t index, const wchar_t *name) {
     RETURN_IF_FAILED(MFStartup(MF_VERSION));
     started_ = true;
     const bool is_private = flags & CLIENT_CAMERA_PRIVATE;
-    RETURN_IF_FAILED(create_mapping(is_private));
+    const auto &identity = camera::CAMERAS[index];
+    // System and administrators write. The Frame Server (Local Service) only reads.
+    RETURN_IF_FAILED(create_mapping(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;LS)(A;;GRGW;;;OW)", is_private ? identity.local_frames_name : identity.frames_name, shared_, mapping_));
+    shared_->frame_size = camera::FRAME_SIZE;
+    MemoryBarrier();
+    shared_->magic = camera::MAGIC;
+    // The Frame Server reports here that an application is watching.
+    RETURN_IF_FAILED(create_mapping(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;LS)(A;;GRGW;;;OW)", is_private ? identity.local_usage_name : identity.usage_name, usage_, usage_mapping_));
     if (is_private) {
       return S_OK;
     }
@@ -67,11 +83,16 @@ struct client_camera_t {
     // Also repairs the registration after the host has moved.
     RETURN_IF_FAILED(DllRegisterServer());
     // The host runs as SYSTEM, so a camera for the "current user" would be invisible to the person using the PC.
-    auto status = create_camera(MFVirtualCameraAccess_AllUsers);
+    auto status = create_camera(MFVirtualCameraAccess_AllUsers, identity, name);
     if (FAILED(status)) {
-      status = create_camera(MFVirtualCameraAccess_CurrentUser);
+      status = create_camera(MFVirtualCameraAccess_CurrentUser, identity, name);
     }
     return status;
+  }
+
+  bool in_use() const {
+    const auto used_at = static_cast<ULONGLONG>(usage_->used_at_ms);
+    return used_at != 0 && GetTickCount64() - used_at < camera::USAGE_TIMEOUT_MS;
   }
 
   HRESULT submit(const std::uint8_t *data, std::uint32_t size, std::uint32_t rotation) {
@@ -108,33 +129,34 @@ struct client_camera_t {
   }
 
 private:
-  HRESULT create_mapping(bool is_private) {
+  template<class T>
+  static HRESULT create_mapping(const wchar_t *access, const wchar_t *name, T *&view, HANDLE &mapping) {
     SECURITY_ATTRIBUTES security {sizeof(security), nullptr, FALSE};
-    // System and administrators write. The Frame Server (Local Service) only reads.
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;LS)(A;;GRGW;;;OW)", SDDL_REVISION_1, &security.lpSecurityDescriptor, nullptr)) {
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(access, SDDL_REVISION_1, &security.lpSecurityDescriptor, nullptr)) {
       return HRESULT_FROM_WIN32(GetLastError());
     }
-    mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE, 0, sizeof(camera::shared_t), is_private ? camera::LOCAL_MAPPING_NAME : camera::MAPPING_NAME);
-    const auto error = GetLastError();
+    DWORD error = ERROR_SUCCESS;
+    // A camera source left by a previous host opens these mappings for brief moments.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE, 0, sizeof(T), name);
+      error = GetLastError();
+      if (!mapping || error != ERROR_ALREADY_EXISTS) {
+        break;
+      }
+      // Never publish into memory that another program may have prepared.
+      CloseHandle(mapping);
+      mapping = nullptr;
+      Sleep(25);
+    }
     LocalFree(security.lpSecurityDescriptor);
-    if (!mapping_) {
+    if (!mapping) {
       return HRESULT_FROM_WIN32(error);
     }
-    if (error == ERROR_ALREADY_EXISTS) {
-      // Never publish into memory that another program may have prepared.
-      return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
-    }
-    shared_ = static_cast<camera::shared_t *>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(camera::shared_t)));
-    if (!shared_) {
-      return HRESULT_FROM_WIN32(GetLastError());
-    }
-    shared_->frame_size = camera::FRAME_SIZE;
-    MemoryBarrier();
-    shared_->magic = camera::MAGIC;
-    return S_OK;
+    view = static_cast<T *>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(T)));
+    return view ? S_OK : HRESULT_FROM_WIN32(GetLastError());
   }
 
-  HRESULT create_camera(MFVirtualCameraAccess access) {
+  HRESULT create_camera(MFVirtualCameraAccess access, const camera::identity_t &identity, const wchar_t *name) {
     // Resolved at run time: the function doesn't exist before Windows 11.
     const auto library = LoadLibraryExW(L"mfsensorgroup.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!library) {
@@ -145,7 +167,7 @@ private:
       return E_NOTIMPL;
     }
     ComPtr<IMFVirtualCamera> camera;
-    RETURN_IF_FAILED(create(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_Session, access, L"Artemis", camera::SOURCE_CLSID_TEXT, nullptr, 0, &camera));
+    RETURN_IF_FAILED(create(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_Session, access, name, identity.clsid_text, nullptr, 0, &camera));
     const auto status = camera->Start(nullptr);
     if (FAILED(status)) {
       camera->Remove();
@@ -153,6 +175,7 @@ private:
       return status;
     }
     camera_ = camera;
+    ++registered;
     return S_OK;
   }
 
@@ -312,10 +335,11 @@ private:
     }
   }
 
-  bool com_ {false};
   bool started_ {false};
   HANDLE mapping_ {nullptr};
   camera::shared_t *shared_ {nullptr};
+  HANDLE usage_mapping_ {nullptr};
+  camera::usage_t *usage_ {nullptr};
   ComPtr<IMFVirtualCamera> camera_;
   ComPtr<IMFTransform> decoder_;
   UINT32 coded_width_ {0};
@@ -327,9 +351,12 @@ private:
   LONGLONG time_ {0};
 };
 
-extern "C" HRESULT __stdcall client_camera_open(std::uint32_t flags, client_camera_t **camera) {
+extern "C" HRESULT __stdcall client_camera_open(std::uint32_t flags, std::uint32_t index, const wchar_t *name, client_camera_t **camera) {
+  if (index >= camera::COUNT || !name) {
+    return E_INVALIDARG;
+  }
   auto created = std::make_unique<client_camera_t>();
-  const auto status = created->open(flags);
+  const auto status = created->open(flags, index, name);
   if (SUCCEEDED(status)) {
     *camera = created.release();
   }
@@ -338,6 +365,10 @@ extern "C" HRESULT __stdcall client_camera_open(std::uint32_t flags, client_came
 
 extern "C" HRESULT __stdcall client_camera_submit(client_camera_t *camera, const std::uint8_t *data, std::uint32_t size, std::uint32_t rotation) {
   return camera->submit(data, size, rotation);
+}
+
+extern "C" BOOL __stdcall client_camera_in_use(client_camera_t *camera) {
+  return camera->in_use();
 }
 
 extern "C" void __stdcall client_camera_close(client_camera_t *camera) {

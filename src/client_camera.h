@@ -1,9 +1,10 @@
 /**
  * @file src/client_camera.h
- * @brief Shows a client's camera as a webcam on the host.
+ * @brief Shows a client's cameras as webcams on the host.
  * @details The client connects to a TCP port of its own, so that camera traffic
  * never delays gamepad input on the control stream. Everything it sends after
- * the greeting is encrypted with a key derived from the session key.
+ * the greeting is encrypted with a key derived from the session key. The host
+ * tells it which webcams are in use, and the client films only those.
  */
 #pragma once
 

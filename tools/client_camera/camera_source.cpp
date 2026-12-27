@@ -57,6 +57,32 @@ namespace {
       close();
     }
 
+    void select(std::uint32_t index) {
+      index_ = index;
+    }
+
+    // Tells the host that an application is watching. The mapping isn't kept open, so
+    // that a restarted host can create it again.
+    void report_use() {
+      const auto now = GetTickCount64();
+      if (now - reported_at_ < camera::USAGE_INTERVAL_MS) {
+        return;
+      }
+      reported_at_ = now;
+      for (const auto name : {camera::CAMERAS[index_].usage_name, camera::CAMERAS[index_].local_usage_name}) {
+        const auto mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
+        if (!mapping) {
+          continue;
+        }
+        if (const auto usage = static_cast<camera::usage_t *>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(camera::usage_t)))) {
+          InterlockedExchange64(&usage->used_at_ms, static_cast<LONG64>(now));
+          UnmapViewOfFile(usage);
+        }
+        CloseHandle(mapping);
+        return;
+      }
+    }
+
     void read(std::uint8_t *output) {
       if (!shared_) {
         open();
@@ -91,7 +117,7 @@ namespace {
     }
 
     void open() {
-      for (const auto name : {camera::MAPPING_NAME, camera::LOCAL_MAPPING_NAME}) {
+      for (const auto name : {camera::CAMERAS[index_].frames_name, camera::CAMERAS[index_].local_frames_name}) {
         mapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
         if (!mapping_) {
           continue;
@@ -115,6 +141,8 @@ namespace {
       }
     }
 
+    std::uint32_t index_ {0};
+    ULONGLONG reported_at_ {0};
     HANDLE mapping_ {nullptr};
     const camera::shared_t *shared_ {nullptr};
   };
@@ -123,7 +151,8 @@ namespace {
 
   class stream_t: public RuntimeClass<RuntimeClassFlags<ClassicCom>, ChainInterfaces<IMFMediaStream2, IMFMediaStream, IMFMediaEventGenerator>, IKsControl> {
   public:
-    HRESULT RuntimeClassInitialize(IMFMediaSource *source) {
+    HRESULT RuntimeClassInitialize(IMFMediaSource *source, std::uint32_t index) {
+      reader_.select(index);
       source_ = source;
       RETURN_IF_FAILED(MFCreateEventQueue(&queue_));
       ComPtr<IMFMediaType> type;
@@ -300,6 +329,7 @@ namespace {
           const auto now = MFGetSystemTime();
           next_frame_ = next_frame_ + FRAME_DURATION < now ? now + FRAME_DURATION : next_frame_ + FRAME_DURATION;
         }
+        reader_.report_use();
         const auto status = deliver(token.Get());
         if (FAILED(status)) {
           queue_->QueueEventParamVar(MEError, GUID_NULL, status, nullptr);
@@ -343,14 +373,14 @@ namespace {
 
   class source_t: public RuntimeClass<RuntimeClassFlags<ClassicCom>, ChainInterfaces<IMFMediaSourceEx, IMFMediaSource, IMFMediaEventGenerator>, IMFGetService, IKsControl> {
   public:
-    HRESULT RuntimeClassInitialize(IMFAttributes *activation) {
+    HRESULT RuntimeClassInitialize(IMFAttributes *activation, std::uint32_t index) {
       RETURN_IF_FAILED(MFCreateEventQueue(&queue_));
       RETURN_IF_FAILED(MFCreateAttributes(&attributes_, 4));
       if (activation) {
         // Keeps the symbolic link and category set by the Frame Server.
         RETURN_IF_FAILED(activation->CopyAllItems(attributes_.Get()));
       }
-      RETURN_IF_FAILED(MakeAndInitialize<stream_t>(&stream_, this));
+      RETURN_IF_FAILED(MakeAndInitialize<stream_t>(&stream_, this, index));
       IMFStreamDescriptor *descriptors[] {stream_->descriptor()};
       RETURN_IF_FAILED(MFCreatePresentationDescriptor(ARRAYSIZE(descriptors), descriptors, &presentation_));
       return presentation_->SelectStream(0);
@@ -486,15 +516,16 @@ namespace {
   };
 
   // Windows creates this object, then asks it for the source.
-  class __declspec(uuid("7C2F6E0B-5B0E-4B7E-9C5D-2B7B6E1A9D41")) activate_t: public RuntimeClass<RuntimeClassFlags<ClassicCom>, ChainInterfaces<IMFActivate, IMFAttributes>> {
+  class activate_t: public RuntimeClass<RuntimeClassFlags<ClassicCom>, ChainInterfaces<IMFActivate, IMFAttributes>> {
   public:
-    HRESULT RuntimeClassInitialize() {
+    HRESULT RuntimeClassInitialize(std::uint32_t index) {
+      index_ = index;
       return MFCreateAttributes(&attributes_, 4);
     }
 
     IFACEMETHODIMP ActivateObject(REFIID iid, void **object) override {
       if (!source_) {
-        RETURN_IF_FAILED(MakeAndInitialize<source_t>(&source_, attributes_.Get()));
+        RETURN_IF_FAILED(MakeAndInitialize<source_t>(&source_, attributes_.Get(), index_));
       }
       return source_.CopyTo(iid, object);
     }
@@ -551,9 +582,37 @@ namespace {
   private:
     ComPtr<IMFAttributes> attributes_;
     ComPtr<source_t> source_;
+    std::uint32_t index_ {0};
   };
 
-  CoCreatableClass(activate_t);
+  class factory_t: public RuntimeClass<RuntimeClassFlags<ClassicCom>, IClassFactory> {
+  public:
+    explicit factory_t(std::uint32_t index):
+        index_ {index} {
+    }
+
+    IFACEMETHODIMP CreateInstance(IUnknown *outer, REFIID iid, void **object) override {
+      *object = nullptr;
+      if (outer) {
+        return CLASS_E_NOAGGREGATION;
+      }
+      ComPtr<activate_t> activate;
+      RETURN_IF_FAILED(MakeAndInitialize<activate_t>(&activate, index_));
+      return activate.CopyTo(iid, object);
+    }
+
+    IFACEMETHODIMP LockServer(BOOL lock) override {
+      if (lock) {
+        Module<InProc>::GetModule().IncrementObjectCount();
+      } else {
+        Module<InProc>::GetModule().DecrementObjectCount();
+      }
+      return S_OK;
+    }
+
+  private:
+    std::uint32_t index_;
+  };
 }  // namespace
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
@@ -565,7 +624,14 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 }
 
 STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **object) {
-  return Module<InProc>::GetModule().GetClassObject(clsid, iid, object);
+  *object = nullptr;
+  for (std::uint32_t index = 0; index < camera::COUNT; ++index) {
+    if (clsid == camera::CAMERAS[index].clsid) {
+      const auto factory = Make<factory_t>(index);
+      return factory ? factory.CopyTo(iid, object) : E_OUTOFMEMORY;
+    }
+  }
+  return CLASS_E_CLASSNOTAVAILABLE;
 }
 
 STDAPI DllCanUnloadNow() {
@@ -579,20 +645,32 @@ STDAPI DllRegisterServer() {
     return E_FAIL;
   }
   // The Frame Server runs as a service and only sees machine-wide classes.
-  const auto key = std::wstring {L"Software\\Classes\\CLSID\\"} + camera::SOURCE_CLSID_TEXT;
-  const wchar_t name[] = L"Vibepollo client camera";
-  auto status = RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.c_str(), nullptr, REG_SZ, name, sizeof(name));
-  if (status == ERROR_SUCCESS) {
-    status = RegSetKeyValueW(HKEY_LOCAL_MACHINE, (key + L"\\InprocServer32").c_str(), nullptr, REG_SZ, path, (length + 1) * sizeof(wchar_t));
+  auto result = S_OK;
+  for (const auto &identity : camera::CAMERAS) {
+    const auto key = std::wstring {L"Software\\Classes\\CLSID\\"} + identity.clsid_text;
+    const wchar_t name[] = L"Vibepollo client camera";
+    auto status = RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.c_str(), nullptr, REG_SZ, name, sizeof(name));
+    if (status == ERROR_SUCCESS) {
+      status = RegSetKeyValueW(HKEY_LOCAL_MACHINE, (key + L"\\InprocServer32").c_str(), nullptr, REG_SZ, path, (length + 1) * sizeof(wchar_t));
+    }
+    if (status == ERROR_SUCCESS) {
+      const wchar_t model[] = L"Both";
+      status = RegSetKeyValueW(HKEY_LOCAL_MACHINE, (key + L"\\InprocServer32").c_str(), L"ThreadingModel", REG_SZ, model, sizeof(model));
+    }
+    if (status != ERROR_SUCCESS) {
+      result = HRESULT_FROM_WIN32(status);
+    }
   }
-  if (status == ERROR_SUCCESS) {
-    const wchar_t model[] = L"Both";
-    status = RegSetKeyValueW(HKEY_LOCAL_MACHINE, (key + L"\\InprocServer32").c_str(), L"ThreadingModel", REG_SZ, model, sizeof(model));
-  }
-  return HRESULT_FROM_WIN32(status);
+  return result;
 }
 
 STDAPI DllUnregisterServer() {
-  const auto status = RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring {L"Software\\Classes\\CLSID\\"} + camera::SOURCE_CLSID_TEXT).c_str());
-  return status == ERROR_FILE_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(status);
+  auto result = S_OK;
+  for (const auto &identity : camera::CAMERAS) {
+    const auto status = RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring {L"Software\\Classes\\CLSID\\"} + identity.clsid_text).c_str());
+    if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND) {
+      result = HRESULT_FROM_WIN32(status);
+    }
+  }
+  return result;
 }

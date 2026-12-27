@@ -828,7 +828,7 @@
     "install_steam_audio_drivers": "Install Steam Audio Drivers",
     "install_steam_audio_drivers_desc": "If Steam is installed, this will automatically install the Steam Streaming Speakers driver to support 5.1/7.1 surround sound and muting host audio.",
     "stream_camera": "Client camera",
-    "stream_camera_desc": "Accept the camera of a compatible client and expose it as a webcam named Artemis. Requires Windows 11. Takes effect after a restart.",
+    "stream_camera_desc": "Accept the cameras of a compatible client and expose each one as a webcam. The client films only while an application uses it. Requires Windows 11. Takes effect after a restart.",
     "stream_mic": "Client microphone",
     "stream_mic_desc": "Accept the microphone of a compatible client and expose it as a virtual microphone on this PC. The signed Steam Streaming Microphone driver is installed automatically when Steam is present.",
     "mic_auto_gain": "Automatic microphone volume",

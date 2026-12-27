@@ -10,8 +10,14 @@ extern "C" {
   // Tests only: frames stay in this process tree and no camera is registered.
   constexpr std::uint32_t CLIENT_CAMERA_PRIVATE = 1;
 
-  // Creates the "Artemis" camera. It stays visible, black, until client_camera_close().
-  using client_camera_open_fn = HRESULT(__stdcall *)(std::uint32_t flags, client_camera_t **camera);
+  constexpr std::uint32_t CLIENT_CAMERA_COUNT = 2;
+
+  // Creates camera number `index`. It stays visible, black, until client_camera_close().
+  // The caller must have initialized COM for multithreading. Calls for one camera must not overlap.
+  using client_camera_open_fn = HRESULT(__stdcall *)(std::uint32_t flags, std::uint32_t index, const wchar_t *name, client_camera_t **camera);
+
+  // Whether an application is currently watching the camera.
+  using client_camera_in_use_fn = BOOL(__stdcall *)(client_camera_t *camera);
 
   // Decodes one H.264 access unit (Annex B) and shows it.
   // rotation: clockwise quarter turns that make the picture upright.

@@ -7,10 +7,14 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <limits>
+#include <list>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -41,7 +45,9 @@ using boost::asio::ip::tcp;
 namespace client_camera {
   namespace {
     constexpr auto GREETING_TIMEOUT = 3s;
-    constexpr auto FRAME_TIMEOUT = 5s;
+    constexpr auto MESSAGE_TIMEOUT = 10s;
+    constexpr auto DEMAND_INTERVAL = 2s;
+    constexpr std::size_t MAX_CONNECTIONS = 4;
     constexpr auto POLL_INTERVAL = 200ms;
 
     struct credentials_t {
@@ -79,62 +85,131 @@ namespace client_camera {
       return platf::appdata().parent_path() / "tools" / "vibepollo_camera.dll";
     }
 
-    /**
-     * @brief The virtual webcam. Used from the server thread only.
-     */
-    class webcam_t {
-    public:
-      ~webcam_t() {
-        if (camera_) {
-          close_(camera_);
+    struct library_t {
+      client_camera_open_fn open;
+      client_camera_submit_fn submit;
+      client_camera_in_use_fn in_use;
+      client_camera_close_fn close;
+    };
+
+    const library_t *load_library() {
+      // Never unloaded: Windows may still be using its class factory.
+      static const auto library = []() -> std::optional<library_t> {
+        const auto module = LoadLibraryExW(library_path().c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) {
+          BOOST_LOG(warning) << "Client camera: couldn't load the camera library: "sv << GetLastError();
+          return std::nullopt;
         }
-        // The library stays loaded: Windows may still be using its class factory.
+        const auto find = [module](const char *name) {
+          return reinterpret_cast<void *>(GetProcAddress(module, name));
+        };
+        library_t found {
+          reinterpret_cast<client_camera_open_fn>(find("client_camera_open")),
+          reinterpret_cast<client_camera_submit_fn>(find("client_camera_submit")),
+          reinterpret_cast<client_camera_in_use_fn>(find("client_camera_in_use")),
+          reinterpret_cast<client_camera_close_fn>(find("client_camera_close")),
+        };
+        if (!found.open || !found.submit || !found.in_use || !found.close) {
+          BOOST_LOG(warning) << "Client camera: the camera library is incompatible"sv;
+          return std::nullopt;
+        }
+        return found;
+      }();
+      return library ? &*library : nullptr;
+    }
+
+    /**
+     * @brief The camera library needs COM on every thread that calls it.
+     */
+    class com_t {
+    public:
+      com_t():
+          initialized_ {SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))} {
+      }
+
+      ~com_t() {
+        if (initialized_) {
+          CoUninitialize();
+        }
+      }
+
+      com_t(const com_t &) = delete;
+      com_t &operator=(const com_t &) = delete;
+
+    private:
+      bool initialized_;
+    };
+
+    /**
+     * @brief The virtual webcams, one per camera of the client.
+     */
+    class webcams_t {
+    public:
+      ~webcams_t() {
+        for (const auto camera : cameras_) {
+          if (camera) {
+            load_library()->close(camera);
+          }
+        }
       }
 
       /**
-       * @brief Creates the webcam if needed. It then stays, black between uses, so that applications keep it selected.
+       * @brief Creates missing webcams. They then stay, black between uses, so that applications keep them selected.
+       * @return The requested cameras that are available.
        */
-      bool ready() {
-        return camera_ || open();
+      std::uint32_t open(std::uint32_t wanted) {
+        const auto library = load_library();
+        if (!library) {
+          return 0;
+        }
+        const bool french = config::sunshine.locale == "fr";
+        const std::array<const wchar_t *, protocol::CAMERAS> names {french ? L"Artemis avant" : L"Artemis Front", french ? L"Artemis arri\u00e8re" : L"Artemis Back"};
+        std::lock_guard lock {mutex_};
+        std::uint32_t available = 0;
+        for (std::uint32_t index = 0; index < protocol::CAMERAS; ++index) {
+          if (!(wanted & 1U << index)) {
+            continue;
+          }
+          if (!cameras_[index]) {
+            const auto status = library->open(0, index, names[index], &cameras_[index]);
+            if (FAILED(status)) {
+              cameras_[index] = nullptr;
+              BOOST_LOG(warning) << "Client camera: Windows refused virtual camera "sv << index << ": 0x"sv << util::hex(status).to_string_view();
+              continue;
+            }
+            BOOST_LOG(info) << "Client camera: applications can use ["sv << platf::to_utf8(names[index]) << ']';
+          }
+          available |= 1U << index;
+        }
+        return available;
+      }
+
+      std::uint32_t in_use() {
+        std::lock_guard lock {mutex_};
+        std::uint32_t used = 0;
+        for (std::uint32_t index = 0; index < protocol::CAMERAS; ++index) {
+          if (cameras_[index] && load_library()->in_use(cameras_[index])) {
+            used |= 1U << index;
+          }
+        }
+        return used;
       }
 
       void show(const protocol::frame_t &frame) {
-        const auto status = submit_(camera_, reinterpret_cast<const std::uint8_t *>(frame.h264.data()), static_cast<std::uint32_t>(frame.h264.size()), frame.rotation);
+        std::lock_guard lock {mutex_};
+        const auto camera = cameras_[frame.camera];
+        if (!camera) {
+          return;
+        }
+        const auto status = load_library()->submit(camera, reinterpret_cast<const std::uint8_t *>(frame.h264.data()), static_cast<std::uint32_t>(frame.h264.size()), frame.rotation);
         if (FAILED(status)) {
           BOOST_LOG(debug) << "Client camera: couldn't decode a frame: 0x"sv << util::hex(status).to_string_view();
         }
       }
 
     private:
-      bool open() {
-        const auto library = LoadLibraryExW(library_path().c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!library) {
-          BOOST_LOG(warning) << "Client camera: couldn't load the camera library: "sv << GetLastError();
-          return false;
-        }
-        const auto find = [library](const char *name) {
-          return reinterpret_cast<void *>(GetProcAddress(library, name));
-        };
-        const auto open_camera = reinterpret_cast<client_camera_open_fn>(find("client_camera_open"));
-        submit_ = reinterpret_cast<client_camera_submit_fn>(find("client_camera_submit"));
-        close_ = reinterpret_cast<client_camera_close_fn>(find("client_camera_close"));
-        if (!open_camera || !submit_ || !close_) {
-          BOOST_LOG(warning) << "Client camera: the camera library is incompatible"sv;
-          return false;
-        }
-        const auto status = open_camera(0, &camera_);
-        if (FAILED(status)) {
-          camera_ = nullptr;
-          BOOST_LOG(warning) << "Client camera: Windows refused the virtual camera: 0x"sv << util::hex(status).to_string_view();
-          return false;
-        }
-        BOOST_LOG(info) << "Client camera: ready, applications can use [Artemis]"sv;
-        return true;
-      }
-
-      client_camera_t *camera_ {nullptr};
-      client_camera_submit_fn submit_ {nullptr};
-      client_camera_close_fn close_ {nullptr};
+      std::mutex mutex_;
+      std::array<client_camera_t *, protocol::CAMERAS> cameras_ {};
     };
 
     bool system_supported() {
@@ -143,10 +218,19 @@ namespace client_camera {
       return platf::is_windows_11_or_later() && std::filesystem::exists(library_path(), ignored);
     }
 #else
-    class webcam_t {
+    struct com_t {
+      com_t() {
+      }
+    };
+
+    class webcams_t {
     public:
-      bool ready() {
-        return false;
+      std::uint32_t open([[maybe_unused]] std::uint32_t wanted) {
+        return 0;
+      }
+
+      std::uint32_t in_use() {
+        return 0;
       }
 
       void show([[maybe_unused]] const protocol::frame_t &frame) {
@@ -163,8 +247,9 @@ namespace client_camera {
      */
     class connection_t {
     public:
-      connection_t(boost::asio::io_context &context, tcp::socket socket, std::stop_token stop):
-          context_ {context},
+      connection_t(std::unique_ptr<boost::asio::io_context> context, tcp::socket socket, std::stop_token stop):
+          owned_context_ {std::move(context)},
+          context_ {*owned_context_},
           socket_ {std::move(socket)},
           stop_ {std::move(stop)} {
       }
@@ -178,10 +263,13 @@ namespace client_camera {
           done = true;
         });
         const auto deadline = std::chrono::steady_clock::now() + timeout;
+        bool interrupted = !alive();
         while (!done) {
-          context_.restart();
-          context_.run_one_for(POLL_INTERVAL);
-          if (!done && (stop_.stop_requested() || std::chrono::steady_clock::now() >= deadline || !alive())) {
+          if (!interrupted) {
+            context_.restart();
+            context_.run_one_for(POLL_INTERVAL);
+          }
+          if (!done && (interrupted || stop_.stop_requested() || std::chrono::steady_clock::now() >= deadline || !alive())) {
             boost::system::error_code ignored;
             socket_.close(ignored);
             // The handler refers to this frame, so it has to run before returning.
@@ -195,13 +283,14 @@ namespace client_camera {
         return !result;
       }
 
-      bool write(std::uint8_t value) {
+      bool write(const void *data, std::size_t size) {
         boost::system::error_code ec;
-        boost::asio::write(socket_, boost::asio::buffer(&value, 1), ec);
+        boost::asio::write(socket_, boost::asio::buffer(data, size), ec);
         return !ec;
       }
 
     private:
+      std::unique_ptr<boost::asio::io_context> owned_context_;
       boost::asio::io_context &context_;
       tcp::socket socket_;
       std::stop_token stop_;
@@ -225,7 +314,58 @@ namespace client_camera {
       return found != shared.sessions.end() && found->second.id == id;
     }
 
-    void serve(connection_t &connection, webcam_t &webcam) {
+    /**
+     * @brief Tells the client which cameras applications are using, so that it films only then.
+     */
+    class demand_t {
+    public:
+      demand_t(connection_t &connection, webcams_t &webcams, const crypto::aes_t &key, const protocol::nonce_t &nonce, std::uint32_t cameras):
+          connection_ {connection},
+          webcams_ {webcams},
+          cipher_ {key, false},
+          nonce_ {nonce},
+          cameras_ {cameras} {
+      }
+
+      bool update() {
+        const auto now = std::chrono::steady_clock::now();
+        const auto used = webcams_.in_use() & cameras_;
+        if (used == sent_ && now - sent_at_ < DEMAND_INTERVAL) {
+          return true;
+        }
+        if (used != sent_.value_or(0)) {
+          BOOST_LOG(info) << "Client camera: in use by applications: front="sv << !!(used & 1) << " back="sv << !!(used & 2);
+        }
+        sent_ = used;
+        sent_at_ = now;
+
+        const auto plaintext = protocol::make_demand(used);
+        const auto iv_bytes = protocol::make_iv(nonce_, protocol::direction_e::host_to_client, counter_++);
+        crypto::aes_t iv {iv_bytes.begin(), iv_bytes.end()};
+        std::array<std::uint8_t, 4 + protocol::TAG_SIZE + crypto::cipher::round_to_pkcs7_padded(protocol::FRAME_HEADER_SIZE)> message {};
+        if (cipher_.encrypt({plaintext.data(), plaintext.size()}, message.data() + 4, &iv) < 0) {
+          return false;
+        }
+        constexpr auto size = protocol::TAG_SIZE + protocol::FRAME_HEADER_SIZE;
+        message[3] = static_cast<std::uint8_t>(size);
+        return connection_.write(message.data(), 4 + size);
+      }
+
+    private:
+      connection_t &connection_;
+      webcams_t &webcams_;
+      crypto::cipher::gcm_t cipher_;
+      protocol::nonce_t nonce_;
+      std::uint32_t cameras_;
+      std::uint32_t counter_ {0};
+      std::optional<std::uint32_t> sent_;
+      std::chrono::steady_clock::time_point sent_at_ {};
+    };
+
+    void serve(connection_t &connection, webcams_t &webcams, std::atomic<std::uint64_t> &newest) {
+      const auto answer = [&connection](std::uint8_t accepted) {
+        return connection.write(&accepted, 1);
+      };
       std::array<char, protocol::GREETING_SIZE> raw;
       if (!connection.read(raw.data(), raw.size(), GREETING_TIMEOUT, [] {
             return true;
@@ -236,28 +376,32 @@ namespace client_camera {
       const auto [session, key] = greeting ? find_session(greeting->id) : std::pair<const void *, crypto::aes_t> {};
       if (!session) {
         BOOST_LOG(debug) << "Client camera: rejected an unknown connection"sv;
-        connection.write(0);
+        answer(0);
         return;
       }
-      // Refusing lets the client tell its user, instead of filming for nothing.
-      if (!webcam.ready()) {
-        connection.write(0);
+      // Refusing lets the client tell its user.
+      const auto cameras = webcams.open(greeting->cameras);
+      if (!cameras) {
+        answer(0);
         return;
       }
-      if (!connection.write(1)) {
+      if (!answer(1)) {
         return;
       }
+      // The webcams show one client: the last one that connected.
+      const auto number = ++newest;
       BOOST_LOG(info) << "Client camera: connected"sv;
 
-      const auto alive = [session, id = greeting->id] {
-        return is_connected(session, id);
+      demand_t demand {connection, webcams, key, greeting->nonce, cameras};
+      const auto alive = [&, session, id = greeting->id] {
+        return newest == number && is_connected(session, id) && demand.update();
       };
       crypto::cipher::gcm_t cipher {key, false};
       std::vector<char> message;
       std::vector<std::uint8_t> plaintext;
       for (std::uint32_t counter = 0;; ++counter) {
         std::array<std::uint8_t, 4> size_bytes;
-        if (!connection.read(size_bytes.data(), size_bytes.size(), FRAME_TIMEOUT, alive)) {
+        if (!connection.read(size_bytes.data(), size_bytes.size(), MESSAGE_TIMEOUT, alive)) {
           break;
         }
         const auto size = protocol::parse_size(size_bytes);
@@ -266,27 +410,33 @@ namespace client_camera {
           break;
         }
         message.resize(*size);
-        if (!connection.read(message.data(), message.size(), FRAME_TIMEOUT, alive)) {
+        if (!connection.read(message.data(), message.size(), MESSAGE_TIMEOUT, alive)) {
           break;
         }
-        const auto iv_bytes = protocol::make_iv(greeting->nonce, counter);
+        const auto iv_bytes = protocol::make_iv(greeting->nonce, protocol::direction_e::client_to_host, counter);
         crypto::aes_t iv {iv_bytes.begin(), iv_bytes.end()};
         if (cipher.decrypt({message.data(), message.size()}, plaintext, &iv)) {
           BOOST_LOG(warning) << "Client camera: couldn't decrypt a message"sv;
           break;
         }
-        const auto frame = protocol::parse_frame({reinterpret_cast<const char *>(plaintext.data()), plaintext.size()});
-        if (!frame) {
+        const std::string_view content {reinterpret_cast<const char *>(plaintext.data()), plaintext.size()};
+        if (const auto frame = protocol::parse_frame(content)) {
+          webcams.show(*frame);
+        } else if (!protocol::is_alive(content)) {
           BOOST_LOG(warning) << "Client camera: invalid message"sv;
           break;
         }
-        webcam.show(*frame);
         if (counter == std::numeric_limits<std::uint32_t>::max()) {
           break;
         }
       }
       BOOST_LOG(info) << "Client camera: disconnected"sv;
     }
+
+    struct worker_t {
+      std::atomic<bool> done {false};
+      std::jthread thread;  // Last, so that it ends before the flag goes away.
+    };
 
     void run(const std::stop_token &stop) {
       platf::set_thread_name("client_camera");
@@ -307,9 +457,13 @@ namespace client_camera {
         return;
       }
 
-      webcam_t webcam;
+      const com_t com;
+      webcams_t webcams;
+      std::atomic<std::uint64_t> newest {0};
+      std::list<worker_t> workers;
       while (!stop.stop_requested()) {
-        tcp::socket socket {context};
+        auto client_context = std::make_unique<boost::asio::io_context>();
+        tcp::socket socket {*client_context};
         bool done = false;
         boost::system::error_code result;
         acceptor.async_accept(socket, [&](const boost::system::error_code &ec) {
@@ -334,9 +488,24 @@ namespace client_camera {
           }
           continue;
         }
-        // One webcam, so one client at a time. The next one waits in the backlog.
-        connection_t connection {context, std::move(socket), stop};
-        serve(connection, webcam);
+        workers.remove_if([](const worker_t &worker) {
+          return worker.done.load();
+        });
+        if (workers.size() >= MAX_CONNECTIONS) {
+          continue;
+        }
+        auto &worker = workers.emplace_back();
+        worker.thread = std::jthread {[&worker, &webcams, &newest, client_context = std::move(client_context), socket = std::move(socket)](const std::stop_token &worker_stop) mutable {
+          platf::set_thread_name("client_camera");
+          const com_t worker_com;
+          try {
+            connection_t connection {std::move(client_context), std::move(socket), worker_stop};
+            serve(connection, webcams, newest);
+          } catch (const std::exception &error) {
+            BOOST_LOG(warning) << "Client camera: "sv << error.what();
+          }
+          worker.done = true;
+        }};
       }
     }
   }  // namespace

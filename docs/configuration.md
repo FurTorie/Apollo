@@ -1176,7 +1176,8 @@ dualsense_haptics_gain = 1.5
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Accepts the camera of a compatible client and exposes it as a webcam named Artemis. Requires Windows 11, an
+            Accepts the cameras of a compatible client and exposes each one as a webcam. The client films only while
+            an application uses the webcam. Requires Windows 11, an
             input permission for the client, and TCP port 48002 (base port + 13). Takes effect after a restart.
             @note{This option is only supported on Windows.}
         </td>
