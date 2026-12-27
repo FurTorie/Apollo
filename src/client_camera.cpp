@@ -37,6 +37,8 @@
 #ifdef _WIN32
   #include "platform/windows/misc.h"
   #include "tools/client_camera/camera_api.h"
+
+  #include <objbase.h>
 #endif
 
 using namespace std::literals;
