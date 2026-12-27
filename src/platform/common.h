@@ -466,6 +466,7 @@ namespace platf {
     constexpr caps_t pen_touch = 0x01;  // Pen and touch events
     constexpr caps_t controller_touch = 0x02;  // Controller touch events
     constexpr caps_t client_microphone = 0x00010000;  // Client microphone packets (0x3003, Apollo protocol extension)
+    constexpr caps_t video_pause = 0x00020000;  // Video can be paused per client (0x3004, Apollo protocol extension)
   };  // namespace platform_caps
 
   struct gamepad_state_t {

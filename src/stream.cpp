@@ -79,6 +79,7 @@ extern "C" {
 #include "video_adaptive_pacing.h"
 #include "video_fec_status.h"
 #include "video_pacing_policy.h"
+#include "video_pause.h"
 #include "webrtc_stream.h"
 #ifdef _WIN32
   #include "platform/windows/frame_limiter.h"
@@ -119,6 +120,7 @@ extern "C" {
 #define IDX_STEAM_HAPTIC 19
 #define IDX_STEAM_SETTINGS 20
 #define IDX_CLIENT_MICROPHONE 21
+#define IDX_VIDEO_PAUSE 22
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -143,6 +145,7 @@ static const short packetTypes[] = {
   STEAM_HAPTIC_PACKET_TYPE,  // 0x5504: Steam Controller haptic report (Vibepollo protocol extension)
   STEAM_SETTINGS_PACKET_TYPE,  // 0x5505: Steam Controller settings write (Vibepollo protocol extension)
   0x3003,  // Client microphone audio (Apollo protocol extension)
+  0x3004,  // Pause or resume video for a client in the background (Apollo protocol extension)
 };
 
 namespace asio = boost::asio;
@@ -682,6 +685,8 @@ namespace stream {
 
       std::optional<crypto::cipher::gcm_t> cipher;
       std::uint64_t gcm_iv_counter;
+
+      video_pause_t pause;
 
       safe::mail_raw_t::event_t<bool> idr_events;
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;
@@ -1945,6 +1950,19 @@ namespace stream {
       client_microphone::on_packet(session, payload);
     });
 
+    server->map(packetTypes[IDX_VIDEO_PAUSE], [](session_t *session, const std::string_view &payload) {
+      if (payload.empty()) {
+        return;
+      }
+      if (payload.front() != 0) {
+        BOOST_LOG(info) << "Pausing video for ["sv << session->device_name << "], which is in the background"sv;
+        session->video.pause.pause();
+      } else if (session->video.pause.resume()) {
+        BOOST_LOG(info) << "Resuming video for ["sv << session->device_name << ']';
+        session->video.idr_events->raise(true);
+      }
+    });
+
     server->map(packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST], [server](session_t *session, const std::string_view &payload) {
       BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST]: "sv << payload << " size: " << payload.size();
 
@@ -2450,6 +2468,10 @@ namespace stream {
 
       auto session = (session_t *) packet->channel_data;
       if (!session) {
+        continue;
+      }
+      // Every PyroWave frame is intra-coded.
+      if (!session->video.pause.should_send(packet->is_idr() || session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT)) {
         continue;
       }
       const auto packet_pop_timestamp = std::chrono::steady_clock::now();

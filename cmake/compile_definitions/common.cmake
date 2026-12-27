@@ -166,6 +166,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/client_microphone.h"
         "${CMAKE_SOURCE_DIR}/src/client_microphone_buffer.h"
         "${CMAKE_SOURCE_DIR}/src/client_microphone_level.h"
+        "${CMAKE_SOURCE_DIR}/src/video_pause.h"
         "${CMAKE_SOURCE_DIR}/src/platform/common.h"
         "${CMAKE_SOURCE_DIR}/src/platform/common_services.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/common_services.h"
