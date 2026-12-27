@@ -40,7 +40,9 @@ TEST(ClientCameraProtocol, NeverRepeatsAnInitializationVector) {
 }
 
 TEST(ClientCameraProtocol, ValidatesFrames) {
-  const auto frame = parse_frame(std::string {"\x01\x03\x00\x00" "data", 8});
+  // The frame refers to the message, which must outlive it.
+  const auto message = std::string {"\x01\x03\x00\x00" "data", 8};
+  const auto frame = parse_frame(message);
   ASSERT_TRUE(frame);
   EXPECT_EQ(frame->rotation, 3U);
   EXPECT_EQ(frame->h264, "data");
