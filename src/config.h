@@ -277,6 +277,7 @@ namespace config {
     std::string format {"opus"};  ///< Encoded stream format: Opus, AC-3, or E-AC-3.
     bool high_quality_audio {false};  ///< Higher bitrate for negotiated Dolby streams; ignored for Opus.
     bool stream_mic {true};  ///< Accept the client's microphone and expose it as a virtual microphone.
+    bool mic_auto_gain {true};  ///< Raise a quiet client microphone automatically.
     bool mic_set_default {true};  ///< Make the virtual microphone the default one while it is in use.
     std::string mic_sink {};  ///< Playback side of the virtual microphone; empty detects it.
   };

@@ -720,6 +720,8 @@
     "install_steam_audio_drivers_desc": "Si Steam est installé, cela installera automatiquement le pilote Steam Streaming Speakers pour prendre en charge le son surround 5.1/7.1 et rendre muet l'audio de l'hôte.",
     "stream_mic": "Micro du client",
     "stream_mic_desc": "Accepte le micro d'un client compatible et l'expose comme micro virtuel sur ce PC. Le pilote signé Steam Streaming Microphone est installé automatiquement si Steam est présent.",
+    "mic_auto_gain": "Volume automatique du micro",
+    "mic_auto_gain_desc": "Augmente automatiquement le micro du client quand la voix est faible.",
     "mic_set_default": "Utiliser le micro du client par défaut",
     "mic_set_default_desc": "Choisit le micro virtuel par défaut tant qu'un client l'utilise, puis remet le micro précédent.",
     "mic_sink": "Périphérique du micro virtuel",

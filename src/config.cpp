@@ -2154,6 +2154,7 @@ namespace config {
     bool_f(vars, "audio_sink_capture_only", audio.sink_capture_only);
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
     bool_f(vars, "stream_mic", audio.stream_mic);
+    bool_f(vars, "mic_auto_gain", audio.mic_auto_gain);
     bool_f(vars, "mic_set_default", audio.mic_set_default);
     string_f(vars, "mic_sink", audio.mic_sink);
     bool_f(vars, "keep_sink_default", audio.keep_default);

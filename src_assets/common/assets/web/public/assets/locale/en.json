@@ -829,6 +829,8 @@
     "install_steam_audio_drivers_desc": "If Steam is installed, this will automatically install the Steam Streaming Speakers driver to support 5.1/7.1 surround sound and muting host audio.",
     "stream_mic": "Client microphone",
     "stream_mic_desc": "Accept the microphone of a compatible client and expose it as a virtual microphone on this PC. The signed Steam Streaming Microphone driver is installed automatically when Steam is present.",
+    "mic_auto_gain": "Automatic microphone volume",
+    "mic_auto_gain_desc": "Raise the client microphone automatically when the voice is quiet.",
     "mic_set_default": "Use the client microphone by default",
     "mic_set_default_desc": "Make the virtual microphone the default one while a client is using it, then restore the previous microphone.",
     "mic_sink": "Virtual microphone device",

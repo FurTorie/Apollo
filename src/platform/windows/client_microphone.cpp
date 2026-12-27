@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -87,6 +88,8 @@ namespace platf {
     private:
       HRESULT status_;
     };
+
+    constexpr PROPERTYKEY KEY_DEVICE_FORMAT {{0xf19f064d, 0x082c, 0x4e27, {0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e, 0x4c}}, 0};
 
     struct endpoint_t {
       std::wstring id;
@@ -414,6 +417,40 @@ namespace platf {
       return false;
     }
 
+    /**
+     * @brief Make both sides of Steam's driver use the same format.
+     * @details The driver copies raw bytes from playback to recording without
+     * converting them. Its defaults differ (48 kHz stereo against 44.1 kHz mono),
+     * which slows voices down more than twice.
+     */
+    void align_format(IMMDeviceEnumerator &enumerator, IPolicyConfig &policy, const endpoint_t &endpoint) {
+      const auto wanted = stereo_format(KSDATAFORMAT_SUBTYPE_PCM);
+
+      IMMDevice *raw_device = nullptr;
+      if (SUCCEEDED(enumerator.GetDevice(endpoint.id.c_str(), &raw_device))) {
+        com_t<IMMDevice> device {raw_device};
+        IPropertyStore *raw_store = nullptr;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &raw_store))) {
+          com_t<IPropertyStore> store {raw_store};
+          PROPVARIANT value;
+          PropVariantInit(&value);
+          const bool same = SUCCEEDED(store->GetValue(KEY_DEVICE_FORMAT, &value)) && value.vt == VT_BLOB &&
+                            value.blob.cbSize == sizeof(wanted) && std::memcmp(value.blob.pBlobData, &wanted, sizeof(wanted)) == 0;
+          PropVariantClear(&value);
+          if (same) {
+            return;
+          }
+        }
+      }
+
+      auto format = wanted;
+      WAVEFORMATEXTENSIBLE previous {};
+      const auto status = policy.SetDeviceFormat(endpoint.id.c_str(), &format.Format, &previous.Format);
+      if (FAILED(status)) {
+        BOOST_LOG(warning) << "Client microphone: couldn't set the format of ["sv << utf_utils::to_utf8(endpoint.name) << "]: "sv << hex(status);
+      }
+    }
+
     class wasapi_microphone_t: public client_microphone_sink_t {
     public:
       ~wasapi_microphone_t() override {
@@ -450,18 +487,14 @@ namespace platf {
           activate_endpoint(*enumerator_, *policy_, eCapture, *capture);
         }
 
-        auto status = initialize(sink->id);
-        if (status == AUDCLNT_E_UNSUPPORTED_FORMAT) {
-          // Steam's driver can be left with a device format that its own engine
-          // rejects. 32-bit PCM is the one known to work.
-          auto format = stereo_format(KSDATAFORMAT_SUBTYPE_PCM);
-          WAVEFORMATEXTENSIBLE previous {};
-          policy_->SetDeviceFormat(sink->id.c_str(), &format.Format, &previous.Format);
+        if (sink->interface_name == STEAM_INTERFACE) {
+          align_format(*enumerator_, *policy_, *sink);
           if (capture) {
-            policy_->SetDeviceFormat(capture->id.c_str(), &format.Format, &previous.Format);
+            align_format(*enumerator_, *policy_, *capture);
           }
-          status = initialize(sink->id);
         }
+
+        const auto status = initialize(sink->id);
         if (FAILED(status)) {
           BOOST_LOG(warning) << "Client microphone: couldn't open ["sv << utf_utils::to_utf8(sink->name) << "]: "sv << hex(status);
           return false;

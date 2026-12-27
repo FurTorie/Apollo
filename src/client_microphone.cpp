@@ -22,6 +22,7 @@
 
 // local includes
 #include "client_microphone_buffer.h"
+#include "client_microphone_level.h"
 #include "config.h"
 #include "logging.h"
 #include "platform/audio.h"
@@ -118,6 +119,9 @@ namespace client_microphone {
           decoded = frame_;
           std::fill_n(pcm_.begin(), decoded, 0.0f);
         }
+        if (config::audio.mic_auto_gain) {
+          leveler_.process(pcm_.data(), static_cast<std::size_t>(decoded), SAMPLE_RATE);
+        }
         offset_ = 0;
         available_ = static_cast<std::size_t>(decoded);
       }
@@ -135,6 +139,7 @@ namespace client_microphone {
 
       std::unique_ptr<OpusDecoder, decltype(&opus_decoder_destroy)> decoder_;
       std::array<float, MAX_FRAME> pcm_ {};
+      leveler_t leveler_;
       std::size_t offset_ {0};
       std::size_t available_ {0};
       int frame_ {DEFAULT_FRAME};

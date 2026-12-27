@@ -1197,6 +1197,30 @@ dualsense_haptics_gain = 1.5
     </tr>
 </table>
 
+### mic_auto_gain
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Raises the client microphone automatically when the voice is quiet. Silence and loud voices are left alone.
+            @note{This option is only supported on Windows.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            mic_auto_gain = disabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### mic_set_default
 
 <table>
