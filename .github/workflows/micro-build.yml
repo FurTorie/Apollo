@@ -5,6 +5,10 @@ on:
   push:
     branches:
       - dorian/micro-host
+    # Documentation doesn't change the program.
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
 
 permissions:
   contents: read
@@ -20,6 +24,7 @@ jobs:
     with:
       use_self_hosted: false
       build_only: true
+      compiler_cache: true
       build_tests: false
       release_commit: ${{ github.sha }}
       # Explicitly not a release: nothing is signed or published.

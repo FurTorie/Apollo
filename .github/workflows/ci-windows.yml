@@ -32,6 +32,11 @@ on:
         required: false
         type: boolean
         default: false
+      compiler_cache:
+        description: Reuse unchanged objects from earlier builds. Leave off for releases.
+        required: false
+        type: boolean
+        default: false
       build_tests:
         required: false
         type: boolean
@@ -346,6 +351,11 @@ jobs:
           fetch-depth: ${{ inputs.daily_unsigned && '0' || '1' }}
           fetch-tags: ${{ inputs.daily_unsigned }}
           submodules: recursive
+        env:
+          # Fetch submodules in parallel.
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: submodule.fetchJobs
+          GIT_CONFIG_VALUE_0: 8
 
       - name: Enforce unsigned daily build policy
         if: inputs.daily_unsigned
@@ -463,6 +473,7 @@ jobs:
           install: >-
             git
             mingw-w64-${{ matrix.toolchain }}-boost
+            ${{ inputs.compiler_cache && format('mingw-w64-{0}-ccache', matrix.toolchain) || '' }}
             mingw-w64-${{ matrix.toolchain }}-cmake
             mingw-w64-${{ matrix.toolchain }}-cppwinrt
             mingw-w64-${{ matrix.toolchain }}-curl-winssl
@@ -649,9 +660,20 @@ jobs:
             Remove-Item Env:DAILY_GAMEPAD_PFX_BASE64, Env:DAILY_GAMEPAD_PFX_PASSWORD -ErrorAction SilentlyContinue
           }
 
+      - name: Restore compiler cache
+        if: inputs.compiler_cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-windows-${{ inputs.build_tests && 'tests' || 'app' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-windows-${{ inputs.build_tests && 'tests' || 'app' }}-
+            ccache-windows-
+
       - name: Build Windows
         shell: msys2 {0}
         env:
+          COMPILER_CACHE: ${{ inputs.compiler_cache }}
           # MSYSTEM is a built-in environment variable of MSYS2.
           # Do not use this environment variable name.
           MATRIX_MSYSTEM: ${{ matrix.msystem }}
@@ -702,6 +724,17 @@ jobs:
             echo "Using pinned TrueHDR runtime: ${SUNSHINE_TRUEHDR_RUNTIME_DIR}"
           fi
 
+          compiler_cache_arg=()
+          if [[ "${COMPILER_CACHE}" == "true" ]]; then
+            export CCACHE_DIR="$(cygpath -m "${RUNNER_TEMP}")/ccache"
+            export CCACHE_MAXSIZE=1500M
+            # MSYS2 updates change file dates but not always the compiler itself.
+            export CCACHE_COMPILERCHECK=content
+            compiler_cache_arg=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+            ccache --version | head -1
+            ccache --zero-stats
+          fi
+
           mkdir -p build
           # Release tag builds omit test targets; ordinary reusable-workflow calls retain them.
           cmake \
@@ -733,10 +766,22 @@ jobs:
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Nonary/Vibepollo/issues" \
             "${vdd_prebuilt_arg[@]}" \
             "${vhf_gamepad_package_arg[@]}" \
-            "${truehdr_runtime_arg[@]}"
+            "${truehdr_runtime_arg[@]}" \
+            "${compiler_cache_arg[@]}"
           echo "::add-matcher::.github/matchers/gcc.json"
           cmake --build build --target all --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
           echo "::remove-matcher owner=gcc::"
+          if [[ "${COMPILER_CACHE}" == "true" ]]; then
+            ccache --show-stats
+          fi
+
+      - name: Save compiler cache
+        # Also after a failed build, so that the fix only compiles what is left.
+        if: always() && inputs.compiler_cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-windows-${{ inputs.build_tests && 'tests' || 'app' }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Test native AMF lifecycle behavior
         if: inputs.build_tests
