@@ -8107,6 +8107,13 @@ launch_session->exact_target_hold.reset();
     return screens;
   }
 
+  bool is_client_screen(const std::string_view uuid) {
+    std::lock_guard<std::mutex> lock(client_mutex);
+    return std::any_of(client_root.named_devices.begin(), client_root.named_devices.end(), [uuid](const auto &client) {
+      return client->uuid == uuid && !client->parent_uuid.empty();
+    });
+  }
+
   void follow_client_permissions(const std::string_view parent_uuid, const crypto::PERM permissions) {
     std::vector<std::string> reduced;
     std::vector<std::pair<std::string, std::string>> changed;

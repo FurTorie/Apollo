@@ -1096,7 +1096,21 @@ namespace VDISPLAY_SUDOVDA {
       return true;
     }
 
+    /// Mode each owned display was created with. The driver returns an existing display unchanged.
+    struct created_mode_t {
+      uint32_t width;
+      uint32_t height;
+      uint32_t refresh_millihz;
+      bool operator==(const created_mode_t &) const = default;
+    };
+
+    std::unordered_map<std::string, created_mode_t> g_created_modes;  // Guarded by g_virtual_display_operation_mutex
+
     void track_virtual_display_removed(const uuid_util::uuid_t &guid) {
+      {
+        std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+        g_created_modes.erase(guid.string());
+      }
       active_virtual_display_tracker().remove(guid);
       erase_render_adapter_request_provenance(guid);
     }
@@ -2056,7 +2070,9 @@ namespace VDISPLAY_SUDOVDA {
     };
 
     std::optional<DisplayConfigIdentity> query_display_config_identity_inner(const VIRTUAL_DISPLAY_ADD_OUT &output) {
-      const UINT flags = QDC_VIRTUAL_MODE_AWARE | QDC_DATABASE_CURRENT;
+      // Include inactive paths. Windows can leave a new display off, and the
+      // caller needs its monitor path to turn it on.
+      const UINT flags = QDC_ALL_PATHS;
       UINT path_count = 0;
       UINT mode_count = 0;
       if (GetDisplayConfigBufferSizes(flags, &path_count, &mode_count) != ERROR_SUCCESS) {
@@ -2069,9 +2085,16 @@ namespace VDISPLAY_SUDOVDA {
         return std::nullopt;
       }
 
+      // Active paths come first: a target also has one inactive path per free source.
+      std::stable_partition(paths.begin(), paths.begin() + path_count, [](const DISPLAYCONFIG_PATH_INFO &path) {
+        return (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+      });
+
       for (UINT i = 0; i < path_count; ++i) {
         const auto &path = paths[i];
-        if (!luid_equals(path.targetInfo.adapterId, output.AdapterLuid) || path.targetInfo.id != output.TargetId) {
+        const bool active = (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+        if (!luid_equals(path.targetInfo.adapterId, output.AdapterLuid) || path.targetInfo.id != output.TargetId ||
+            (!active && !path.targetInfo.targetAvailable)) {
           continue;
         }
 
@@ -2082,7 +2105,8 @@ namespace VDISPLAY_SUDOVDA {
         source_name.header.size = sizeof(source_name);
         source_name.header.adapterId = path.sourceInfo.adapterId;
         source_name.header.id = path.sourceInfo.id;
-        if (DisplayConfigGetDeviceInfo(&source_name.header) == ERROR_SUCCESS && source_name.viewGdiDeviceName[0] != L'\0') {
+        // The source of an inactive path can belong to another display.
+        if (active && DisplayConfigGetDeviceInfo(&source_name.header) == ERROR_SUCCESS && source_name.viewGdiDeviceName[0] != L'\0') {
           identity.source_gdi_device_name = std::wstring(source_name.viewGdiDeviceName);
         }
 
@@ -3921,6 +3945,7 @@ namespace VDISPLAY_SUDOVDA {
       const VIRTUAL_DISPLAY_ADD_OUT &output,
       const uint32_t width,
       const uint32_t height,
+      const uint32_t refresh_millihz,
       std::stop_token stop_token
     ) {
       constexpr auto kIdentityTimeout = std::chrono::seconds(2);
@@ -3929,6 +3954,7 @@ namespace VDISPLAY_SUDOVDA {
       const auto start = std::chrono::steady_clock::now();
       auto deadline = start + kIdentityTimeout;
       bool activation_attempted = false;
+      bool mode_attempted = false;
       std::string last_state = "not enumerated";
 
       std::optional<DisplayConfigIdentity> display_config_identity;
@@ -4004,11 +4030,24 @@ namespace VDISPLAY_SUDOVDA {
               exact_match = &device;
             }
 
-            if (exact_match &&
-                exact_match->m_info &&
-                !exact_match->m_display_name.empty() &&
-                exact_match->m_info->m_resolution.m_width == width &&
-                exact_match->m_info->m_resolution.m_height == height) {
+            const bool active = exact_match && exact_match->m_info && !exact_match->m_display_name.empty();
+            const bool same_size = active &&
+                                   exact_match->m_info->m_resolution.m_width == width &&
+                                   exact_match->m_info->m_resolution.m_height == height;
+            // Windows restores the mode it remembers for this display, which can
+            // date from another screen or refresh rate of the client.
+            if (active && !mode_attempted && std::chrono::steady_clock::now() - start >= kActivationDelay / 2 &&
+                (!same_size || !display_helper_integration::display_refresh_matches(*exact_match, refresh_millihz))) {
+              mode_attempted = true;
+              const bool applied = display_helper_integration::apply_virtual_display_mode(exact_match->m_device_id, width, height, refresh_millihz);
+              BOOST_LOG(info) << "Windows restored another mode for the new virtual display; requesting "
+                              << width << 'x' << height << '@' << refresh_millihz / 1000 << ": "
+                              << (applied ? "done." : "failed.");
+              deadline = std::chrono::steady_clock::now() + kIdentityTimeout;
+              continue;
+            }
+
+            if (same_size && (mode_attempted || display_helper_integration::display_refresh_matches(*exact_match, refresh_millihz))) {
               return exact_virtual_display_identity_t {
                 .device_id = exact_match->m_device_id,
                 .display_name = platf::from_utf8(exact_match->m_display_name),
@@ -4019,7 +4058,6 @@ namespace VDISPLAY_SUDOVDA {
             }
 
             if (exact_match) {
-              const bool active = exact_match->m_info && !exact_match->m_display_name.empty();
               last_state = active ? "active as " + std::to_string(exact_match->m_info->m_resolution.m_width) + 'x' +
                                       std::to_string(exact_match->m_info->m_resolution.m_height) :
                                     "inactive";
@@ -4175,6 +4213,23 @@ namespace VDISPLAY_SUDOVDA {
       } else {
         BOOST_LOG(debug) << "teardown_conflicting_virtual_displays completed for guid=" << requested_uuid.string();
       }
+      // The driver reports success for a GUID it already has, but keeps the old mode.
+      if (replace_existing && is_virtual_display_guid_tracked(requested_uuid)) {
+        const auto created = g_created_modes.find(requested_uuid.string());
+        const auto wanted = VDISPLAY::policy::resolve_creation_refresh(
+          fps, base_fps_millihz, framegen_refresh_active ? framegen_refresh_multiplier : 1,
+          height, platf::query_windows_version().build_number
+        ).requested_millihz;
+        if (created != g_created_modes.end() && created->second != created_mode_t {width, height, wanted}) {
+          BOOST_LOG(info) << "Replacing the virtual display, its mode changes from "
+                          << created->second.width << 'x' << created->second.height << '@' << created->second.refresh_millihz / 1000
+                          << " to " << width << 'x' << height << '@' << wanted / 1000 << '.';
+          if (!remove_virtual_display_impl(guid, false, stop_token)) {
+            BOOST_LOG(error) << "Couldn't remove the virtual display to change its mode.";
+            return std::nullopt;
+          }
+        }
+      }
       if (!enforce_teardown_cooldown_if_needed(stop_token)) {
         return std::nullopt;
       }
@@ -4202,6 +4257,7 @@ namespace VDISPLAY_SUDOVDA {
         height, windows_build
       );
       const uint32_t requested_fps = refresh.requested_millihz;
+      const created_mode_t requested_mode {width, height, requested_fps};
       VIRTUAL_DISPLAY_ADD_OUT output {};
       BOOST_LOG(debug) << "Calling AddVirtualDisplay (driver handle present).";
       if (!AddVirtualDisplay(SUDOVDA_DRIVER_HANDLE, width, height, requested_fps, guid, s_client_name, s_client_uid, output)) {
@@ -4392,6 +4448,7 @@ namespace VDISPLAY_SUDOVDA {
           output,
           width,
           height,
+          requested_fps,
           stop_token
         );
       if (!exact_identity) {
@@ -4414,6 +4471,7 @@ namespace VDISPLAY_SUDOVDA {
       }
       printf("[SUDOVDA] Configuration: W: %d, H: %d, FPS: %d\n", width, height, requested_fps);
 
+      g_created_modes.try_emplace(requested_uuid.string(), requested_mode);
       const auto ready_since = std::chrono::steady_clock::now();
       VirtualDisplayCreationResult result;
       result.display_name = exact_identity->display_name;

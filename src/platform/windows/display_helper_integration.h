@@ -185,6 +185,12 @@ namespace display_helper_integration {
   // stream APPLY/REVERT and deliberately never creates or restores snapshots.
   bool apply_remote_composed_topology(const DisplayTopologyDefinition &topology);
 
+  // Whether an active display runs at this refresh rate, to within one hertz.
+  bool display_refresh_matches(const display_device::EnumeratedDevice &device, std::uint32_t refresh_millihz);
+
+  // Set the mode of one active virtual display without touching the others.
+  bool apply_virtual_display_mode(const std::string &device_id, std::uint32_t width, std::uint32_t height, std::uint32_t refresh_millihz);
+
   // Apply and read back HDR on one already-active Remote Monitor target.
   // A false return means the requested state was not verified.
   bool apply_remote_monitor_hdr_state(const std::string &device_id, bool enabled, bool allow_mutation);

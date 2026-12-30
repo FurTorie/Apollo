@@ -93,6 +93,8 @@ namespace nvhttp {
   void notify_remote_input_transport_lost(std::string_view client_uuid, std::uint64_t generation);
   void notify_remote_monitor_released(std::string_view client_uuid, std::uint64_t generation);
   void reconcile_remote_monitor_owners();
+  /// Whether this identity is an additional screen that a paired client registered.
+  bool is_client_screen(std::string_view uuid);
   // Conservative ownership observation for automatic display recovery. Call
   // under stream_lifecycle_mutex() so a fresh remote-role launch cannot enter
   // between this check and a guarded display mutation.

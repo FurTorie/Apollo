@@ -4144,7 +4144,9 @@ namespace stream {
       if (session.remote_role == remote_session::role_e::monitor && !session.device_uuid.empty()) {
         const bool client_disconnected = session.client_disconnected.load(std::memory_order_acquire);
         if (remote_session::disconnect_monitor_after_stream(
-              config::video.remote_monitor_disconnect_on_stream_end,
+              // The client opens its additional screens again with each stream. A display
+              // left behind would keep windows out of the user's sight.
+              config::video.remote_monitor_disconnect_on_stream_end || nvhttp::is_client_screen(session.device_uuid),
               config::video.remote_monitor_disconnect_on_client_disconnect,
               client_disconnected)) {
           const auto reason = client_disconnected ? "Remote Monitor client disconnected" : "Remote Monitor stream ended";

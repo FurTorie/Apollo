@@ -3597,6 +3597,33 @@ namespace display_helper_integration {
     return error ? std::nullopt : result;
   }
 
+  bool display_refresh_matches(const display_device::EnumeratedDevice &device, const std::uint32_t refresh_millihz) {
+    if (!device.m_info) return false;
+    double refresh = 0;
+    if (const auto *rational = std::get_if<display_device::Rational>(&device.m_info->m_refresh_rate)) {
+      if (rational->m_denominator == 0) return false;
+      refresh = static_cast<double>(rational->m_numerator) / rational->m_denominator;
+    } else if (const auto *value = std::get_if<double>(&device.m_info->m_refresh_rate)) {
+      refresh = *value;
+    }
+    return std::abs(refresh - refresh_millihz / 1000.0) < 1.0;
+  }
+
+  bool apply_virtual_display_mode(const std::string &device_id, const std::uint32_t width, const std::uint32_t height, const std::uint32_t refresh_millihz) {
+    if (device_id.empty() || !width || !height || !refresh_millihz) return false;
+    auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(false);
+    if (!borrowed_output_mutation) return false;
+    try {
+      auto api = std::make_shared<display_device::WinApiLayer>();
+      auto win_dd = std::make_shared<display_device::WinDisplayDevice>(api);
+      display_device::ImpersonatingDisplayDevice dd(win_dd);
+      return dd.setDisplayModes({{device_id, {{width, height}, {refresh_millihz, 1000}}}});
+    } catch (...) {
+      BOOST_LOG(warning) << "Unable to set the mode of the virtual display.";
+      return false;
+    }
+  }
+
   bool apply_remote_monitor_hdr_state(const std::string &device_id, bool enabled, bool allow_mutation) {
     if (device_id.empty()) return false;
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(false);
