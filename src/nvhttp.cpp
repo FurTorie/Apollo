@@ -391,6 +391,7 @@ namespace nvhttp {
 
     bool apply_remote_monitor_composition(const std::vector<remote_display_topology::node_t> &nodes) {
       display_helper_integration::DisplayTopologyDefinition topology;
+      std::optional<std::string> origin_device;
       const auto physical = display_helper_integration::capture_physical_topology();
       if (!physical) return false;
       topology.topology = *physical;
@@ -403,15 +404,35 @@ namespace nvhttp {
       for (const auto &node : nodes) {
         std::string device_id = node.device_id.empty() ? node.id : node.device_id;
         if (!node.physical && !node.preexisting) {
-          const auto resolved = VDISPLAY::resolveActiveVirtualDisplayDeviceIdForStableId(node.id, {}, {}, false);
-          if (!resolved) return false;
+          // Adding a display can make Windows turn a peer off for a moment. This
+          // topology turns it on again, so an inactive display is fine here.
+          const auto resolved = VDISPLAY::resolveOwnedVirtualDisplayDeviceId(node.id);
+          if (!resolved) {
+            BOOST_LOG(warning) << "Remote Monitor: no virtual display is recorded for [" << node.label << "].";
+            return false;
+          }
           device_id = *resolved;
         }
         if (!has_device(device_id)) topology.topology.push_back({device_id});
         topology.monitor_positions.emplace(device_id, display_device::Point {node.x, node.y});
         if (node.primary) topology.primary_device = device_id;
+        if (node.x == 0 && node.y == 0 && !origin_device) origin_device = device_id;
       }
-      return display_helper_integration::apply_remote_composed_topology(topology);
+
+      // Windows keeps the primary display at the origin. Settle that first, so that
+      // the positions below never have to push the primary display away from it.
+      display_helper_integration::DisplayTopologyDefinition first;
+      first.topology = topology.topology;
+      first.primary_device = topology.primary_device ? topology.primary_device : origin_device;
+      for (int attempt = 1; attempt <= 3; ++attempt) {
+        if (display_helper_integration::apply_remote_composed_topology(first) &&
+            display_helper_integration::apply_remote_composed_topology(topology)) {
+          return true;
+        }
+        BOOST_LOG(warning) << "Remote Monitor: Windows refused the display layout (attempt " << attempt << "/3).";
+        std::this_thread::sleep_for(300ms);
+      }
+      return false;
     }
 
     std::optional<remote_display_topology::mode_t> remote_monitor_observed_geometry(const std::string &client_uuid) {
@@ -471,6 +492,7 @@ namespace nvhttp {
       remote_display_topology::instance().set_runtime_callbacks({
         .create_or_reclaim = [](const std::string &client_uuid, const std::string &client_label, const remote_display_topology::mode_t &mode) {
           if (!VDISPLAY::ensure_driver_is_ready()) return false;
+          VDISPLAY::setWatchdogFeedingEnabled(true);
           const auto stable_uuid = VDISPLAY::virtualDisplayUuidFromStableId(client_uuid);
           GUID guid {};
           std::memcpy(&guid, stable_uuid.b8, sizeof(guid));
@@ -5374,6 +5396,8 @@ namespace nvhttp {
             );
           }
           if (!monitor.ready || monitor.output.empty()) {
+            BOOST_LOG(warning) << "Remote Monitor for [" << request_client_identity.name << "] at " << mode << " isn't ready: "
+                               << (monitor.error.empty() ? "no capture target" : monitor.error);
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", monitor.conflict ? 409 : monitor.retryable ? 503 : 500);
             tree.put(

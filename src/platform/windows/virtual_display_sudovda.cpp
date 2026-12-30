@@ -8,6 +8,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/windows/display_helper_coordinator.h"
+#include "src/platform/windows/display_helper_integration.h"
 #include "src/platform/windows/misc.h"
 #include "src/process.h"
 #include "src/state_storage.h"
@@ -204,6 +205,7 @@ namespace VDISPLAY_SUDOVDA {
 
     std::atomic<bool> g_watchdog_feed_requested {false};
     std::atomic<bool> g_watchdog_stop_requested {false};
+    std::atomic<bool> g_watchdog_feeding {false};  // Whether a ping thread currently serves the driver.
     std::atomic<std::int64_t> g_watchdog_grace_deadline_ns {0};
     std::mutex g_watchdog_thread_mutex;
     std::thread g_watchdog_thread;
@@ -3544,8 +3546,10 @@ namespace VDISPLAY_SUDOVDA {
     const auto interval_ms = std::max<long long>(static_cast<long long>(watchdogOut.Timeout) * 1000ll / 3ll, 100ll);
     const auto sleep_duration = std::chrono::milliseconds(interval_ms);
 
+    g_watchdog_feeding.store(true, std::memory_order_release);
     std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle, stop_token] {
       auto close_ping_handle = [ping_handle]() {
+        g_watchdog_feeding.store(false, std::memory_order_release);
         if (ping_handle != INVALID_HANDLE_VALUE) {
           CloseHandle(ping_handle);
         }
@@ -3921,7 +3925,11 @@ namespace VDISPLAY_SUDOVDA {
     ) {
       constexpr auto kIdentityTimeout = std::chrono::seconds(2);
       constexpr auto kPollInterval = std::chrono::milliseconds(50);
-      const auto deadline = std::chrono::steady_clock::now() + kIdentityTimeout;
+      constexpr auto kActivationDelay = std::chrono::milliseconds(400);
+      const auto start = std::chrono::steady_clock::now();
+      auto deadline = start + kIdentityTimeout;
+      bool activation_attempted = false;
+      std::string last_state = "not enumerated";
 
       std::optional<DisplayConfigIdentity> display_config_identity;
       std::optional<std::wstring> added_gdi_name;
@@ -4009,6 +4017,25 @@ namespace VDISPLAY_SUDOVDA {
                                          std::make_optional(platf::from_utf8(exact_match->m_monitor_device_path)),
               };
             }
+
+            if (exact_match) {
+              const bool active = exact_match->m_info && !exact_match->m_display_name.empty();
+              last_state = active ? "active as " + std::to_string(exact_match->m_info->m_resolution.m_width) + 'x' +
+                                      std::to_string(exact_match->m_info->m_resolution.m_height) :
+                                    "inactive";
+              // Windows remembers a topology per set of monitors. It leaves the new
+              // display off if that topology didn't use it, so add it to the others.
+              if (!active && !activation_attempted && std::chrono::steady_clock::now() - start >= kActivationDelay) {
+                activation_attempted = true;
+                display_helper_integration::DisplayTopologyDefinition topology;
+                topology.topology = display_helper_integration::capture_current_topology().value_or(std::vector<std::vector<std::string>> {});
+                topology.topology.push_back({exact_match->m_device_id});
+                const bool applied = display_helper_integration::apply_remote_composed_topology(topology);
+                BOOST_LOG(info) << "Windows left the new virtual display off; activating it: "
+                                << (applied ? "done." : "failed.");
+                deadline = std::chrono::steady_clock::now() + kIdentityTimeout;
+              }
+            }
           }
         }
 
@@ -4020,7 +4047,7 @@ namespace VDISPLAY_SUDOVDA {
       BOOST_LOG(error)
         << "Timed out resolving an exact active SudoVDA device identity from AddVirtualDisplay output "
         << "(adapter_luid=" << output.AdapterLuid.HighPart << ':'
-        << output.AdapterLuid.LowPart << ", target_id=" << output.TargetId << ").";
+        << output.AdapterLuid.LowPart << ", target_id=" << output.TargetId << ", state=" << last_state << ").";
       return std::nullopt;
     }
 
@@ -4422,6 +4449,27 @@ namespace VDISPLAY_SUDOVDA {
 
   }  // namespace
 
+  /**
+   * @brief Resume feeding the driver after its handle was closed and reopened.
+   * @details Closing the handle also ends the ping thread. Without one, the
+   * driver removes every display within seconds of its creation.
+   */
+  static void ensure_watchdog_is_fed(std::stop_token stop_token) {
+    if (g_watchdog_feeding.load(std::memory_order_acquire) || SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
+      return;
+    }
+    auto fail_cb = copy_watchdog_fail_cb();
+    if (!fail_cb) {
+      return;
+    }
+    if (start_ping_thread_impl(std::move(fail_cb), stop_token)) {
+      setWatchdogFeedingEnabled(true);
+      BOOST_LOG(info) << "SudoVDA watchdog: resumed after the driver was reopened.";
+    } else {
+      BOOST_LOG(warning) << "SudoVDA watchdog: couldn't resume; the driver may remove the display.";
+    }
+  }
+
   static std::optional<VirtualDisplayCreationResult> create_virtual_display_with_stop(
     const char *s_client_uid,
     const char *s_client_name,
@@ -4460,6 +4508,8 @@ namespace VDISPLAY_SUDOVDA {
           return std::nullopt;
         }
       }
+      // The retry paths below reopen the handle, and so may an earlier failure.
+      ensure_watchdog_is_fed(stop_token);
 
       auto result = create_virtual_display_once(
         s_hdr_profile,
@@ -5085,6 +5135,19 @@ namespace VDISPLAY_SUDOVDA {
     BOOST_LOG(debug) << "Proven SudoVDA identity for stable_id='" << stable_id
                      << "' is not currently active.";
     return std::nullopt;
+  }
+
+  std::optional<std::string> resolveOwnedVirtualDisplayDeviceId(const std::string &stable_id) {
+    if (stable_id.empty()) {
+      return std::nullopt;
+    }
+    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    const auto uuid = VDISPLAY::virtualDisplayUuidFromStableId(stable_id);
+    const auto identity = g_owned_display_identities.find(uuid.string());
+    if (identity == g_owned_display_identities.end() || identity->second.device_id.empty() || !is_virtual_display_guid_tracked(uuid)) {
+      return std::nullopt;
+    }
+    return identity->second.device_id;
   }
 
   std::optional<std::string> resolveAnyVirtualDisplayDeviceId() {
