@@ -44,6 +44,7 @@
 // local includes
 #include "app_display_policy.h"
 #include "audio.h"
+#include "client_screens_policy.h"
 #include "config.h"
 #include "confighttp.h"
 #include "host_stream_control.h"
@@ -2451,6 +2452,10 @@ namespace nvhttp {
           if (named_cert_p->prefer_10bit_sdr) {
             named_cert_node["prefer_10bit_sdr"] = true;
           }
+          if (!named_cert_p->parent_uuid.empty()) {
+            named_cert_node["parent_uuid"] = named_cert_p->parent_uuid;
+            named_cert_node["screen_index"] = named_cert_p->screen_index;
+          }
           if (named_cert_p->last_seen.has_value()) {
             named_cert_node["last_seen"] = *named_cert_p->last_seen;
           }
@@ -2583,6 +2588,8 @@ namespace nvhttp {
               named_cert_p->name = el.value("name", "");
               named_cert_p->cert = el.value("cert", "");
               named_cert_p->uuid = el.value("uuid", "");
+              named_cert_p->parent_uuid = el.value("parent_uuid", "");
+              named_cert_p->screen_index = util::get_non_string_json_value<int>(el, "screen_index", 0);
               named_cert_p->display_mode = el.value("display_mode", "");
               named_cert_p->hdr_profile = el.value("hdr_profile", "");
               named_cert_p->output_name_override = el.value("output_name_override", "");
@@ -4212,6 +4219,8 @@ namespace nvhttp {
       return true;
     }
 
+    bool screens_available(const crypto::named_cert_t &client);
+
     template<class T>
     void serverinfo(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
       print_req<T>(request);
@@ -4219,11 +4228,13 @@ namespace nvhttp {
       int pair_status = 0;
       bool metrics_supported = false;
       bool sleep_allowed = false;
+      bool screens_supported = false;
       if constexpr (std::is_same_v<SunshineHTTPS, T>) {
         const auto verified_client = get_verified_cert(request);
         pair_status = !resolve_client_identity(request, verified_client).uuid.empty();
         metrics_supported = hardware_metrics::advertised(hardware_metrics_access(request));
         sleep_allowed = verified_client && verified_client->allow_sleep;
+        screens_supported = verified_client && screens_available(*verified_client);
       }
 
       auto local_endpoint = request->local_endpoint();
@@ -4379,6 +4390,7 @@ namespace nvhttp {
       tree.put("root.ServerCodecModeSupport", codec_mode_flags);
 
       tree.put("root.PairStatus", pair_status);
+      tree.put("root.ClientScreensVersion", screens_supported ? client_screens::VERSION : 0);
     // This is the host's outbound physical link, not measured end-to-end
     // throughput. Unknown, wireless, and virtual routes report zero.
     if (pair_status && advertised_video.pyrowave_mode >= 2) {
@@ -4612,6 +4624,119 @@ namespace nvhttp {
       if (changed && !config::sunshine.flags[config::flag::FRESH_STATE]) {
         save_state();
       }
+    }
+
+    /**
+     * @brief Whether this client may stream several of its screens.
+     */
+    bool screens_available(const crypto::named_cert_t &client) {
+#ifdef _WIN32
+      return client.parent_uuid.empty() && client.enabled && !!(client.perm & PERM::_allow_view) &&
+             proc::vDisplayDriverStatus.load(std::memory_order_acquire) == VDISPLAY::DRIVER_STATUS::OK;
+#else
+      return false;
+#endif
+    }
+
+    /**
+     * @brief Accept the certificate of an additional screen. The paired client vouches for it.
+     */
+    bool store_client_screen(const crypto::named_cert_t &parent, const client_screens::request_t &screen, const std::string &pem) {
+      std::string stale;
+      bool known = false;
+      {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        for (const auto &client : client_root.named_devices) {
+          if (client->cert == pem) {
+            // A certificate can't change its role.
+            if (client->parent_uuid != parent.uuid || client->screen_index != screen.index || !client->enabled) return false;
+            known = true;
+          } else if (client->parent_uuid == parent.uuid && client->screen_index == screen.index) {
+            stale = client->uuid;
+          }
+        }
+      }
+      if (!known) {
+        if (!stale.empty() && !unpair_client(stale)) return false;
+        auto added = std::make_shared<crypto::named_cert_t>();
+        added->name = parent.name.substr(0, pairing_policy::max_paired_client_name_length - 16) + " - screen " + std::to_string(screen.index + 1);
+        added->cert = pem;
+        added->uuid = uuid_util::uuid_t::generate().string();
+        added->perm = parent.perm;
+        added->enable_legacy_ordering = parent.enable_legacy_ordering;
+        added->allow_client_commands = false;
+        added->always_use_virtual_display = false;
+        added->parent_uuid = parent.uuid;
+        added->screen_index = screen.index;
+        if (!add_authorized_client(added)) return false;
+        BOOST_LOG(info) << "Added screen "sv << screen.index + 1 << " of client ["sv << parent.name << ']';
+        if (!paired_client_uuid_enabled(parent.uuid, parent.perm)) {
+          // The client lost its access meanwhile.
+          unpair_client(added->uuid);
+          return false;
+        }
+      }
+
+      std::lock_guard layout_lock(display_layout_mutex);
+      nlohmann::json layout;
+      {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        std::string uuid;
+        std::string anchor = screen.anchor == 0 ? parent.uuid : std::string {};
+        for (const auto &client : client_root.named_devices) {
+          if (client->parent_uuid != parent.uuid) continue;
+          if (client->screen_index == screen.index) uuid = client->uuid;
+          if (client->screen_index == screen.anchor) anchor = client->uuid;
+        }
+        if (uuid.empty() || anchor.empty()) return false;
+        layout = remote_display_topology::normalize_layout(nlohmann::json::parse(client_root.remote_display_layout_json, nullptr, false));
+        auto &placement = layout["placements"][uuid];
+        auto wanted = client_screens::placement(screen, anchor, placement);
+        if (placement == wanted) return true;
+        placement = std::move(wanted);
+        client_root.remote_display_layout_json = layout.dump();
+      }
+      save_state();
+      remote_display_topology::instance().set_layout(std::move(layout));
+      return true;
+    }
+
+    void register_client_screen(resp_https_t response, req_https_t request) {
+      pt::ptree tree;
+      auto write = util::fail_guard([&]() {
+        std::ostringstream data;
+        pt::write_xml(data, tree);
+        response->write(data.str());
+        response->close_connection_after_response = true;
+      });
+      const auto finish = [&tree](int status, const char *message) {
+        tree.put("root.<xmlattr>.status_code", status);
+        tree.put("root.<xmlattr>.status_message", message);
+        tree.put("root.accepted", status == 200 ? 1 : 0);
+      };
+
+      const auto client = get_verified_cert(request);
+      if (!client || !screens_available(*client)) {
+        finish(403, "This client can't stream several screens");
+        return;
+      }
+      const auto args = request->parse_query_string();
+      const auto screen = client_screens::parse(get_arg(args, "index", ""), get_arg(args, "anchor", ""), get_arg(args, "edge", ""), get_arg(args, "alignment", ""));
+      const auto hex = get_arg(args, "cert", "");
+      if (!screen || hex.empty() || hex.size() > client_screens::MAX_CERTIFICATE * 2 || hex.size() % 2) {
+        finish(400, "Invalid screen");
+        return;
+      }
+      auto certificate = crypto::x509(util::from_hex_vec(hex, true));
+      if (!certificate || !exact_certificate_identity(certificate)) {
+        finish(400, "Invalid certificate");
+        return;
+      }
+      if (!store_client_screen(*client, *screen, crypto::pem(certificate))) {
+        finish(503, "The screen couldn't be added");
+        return;
+      }
+      finish(200, "OK");
     }
 
     void applist(resp_https_t response, req_https_t request) {
@@ -7439,6 +7564,11 @@ launch_session->exact_target_hold.reset();
     };
     https_server.resource["^/pair/?$"]["GET"] = pair<SunshineHTTPS>;
     https_server.resource["^/pair/?$"]["POST"] = pair<SunshineHTTPS>;
+    https_server.resource["^/screens/v1$"]["GET"] = [run_blocking_nvhttp](auto response, auto request) {
+      run_blocking_nvhttp(response, "screen", [response, request] {
+        register_client_screen(response, request);
+      });
+    };
     https_server.resource["^/unpair/?$"]["GET"] = unpair<SunshineHTTPS>;
     https_server.resource["^/unpair/?$"]["POST"] = unpair<SunshineHTTPS>;
     https_server.resource["^/applist$"]["GET"] = [run_discovery_nvhttp](auto resp, auto req) {
@@ -7939,6 +8069,48 @@ launch_session->exact_target_hold.reset();
     return updated;
   }
 
+  /**
+   * @brief Additional screens that a paired client registered. They have none themselves.
+   */
+  std::vector<std::string> client_screen_uuids(const std::string_view parent_uuid) {
+    std::vector<std::string> screens;
+    std::lock_guard<std::mutex> lock(client_mutex);
+    for (const auto &client : client_root.named_devices) {
+      if (!parent_uuid.empty() && client->parent_uuid == parent_uuid) {
+        screens.push_back(client->uuid);
+      }
+    }
+    return screens;
+  }
+
+  void follow_client_permissions(const std::string_view parent_uuid, const crypto::PERM permissions) {
+    std::vector<std::string> reduced;
+    std::vector<std::pair<std::string, std::string>> changed;
+    {
+      std::lock_guard<std::mutex> lock(client_mutex);
+      for (const auto &client : client_root.named_devices) {
+        if (parent_uuid.empty() || client->parent_uuid != parent_uuid || client->perm == permissions) {
+          continue;
+        }
+        if ((client->perm & permissions) != client->perm) {
+          reduced.push_back(client->uuid);
+        }
+        client->perm = permissions;
+        changed.emplace_back(client->uuid, client->name);
+      }
+    }
+    if (changed.empty()) {
+      return;
+    }
+    save_state();
+    for (const auto &[uuid, name] : changed) {
+      find_and_udpate_session_info(uuid, name, permissions);
+    }
+    for (const auto &uuid : reduced) {
+      revoke_paired_client_access(uuid);
+    }
+  }
+
   bool set_client_enabled(std::string_view uuid, bool enabled) {
     host_stream_control::activity_guard_t activity;
     if (!activity) return false;
@@ -7980,6 +8152,9 @@ launch_session->exact_target_hold.reset();
     }
     if (!enabled || (!persisted && !previously_enabled)) {
       revoke_paired_client_access(uuid);
+    }
+    for (const auto &screen : client_screen_uuids(uuid)) {
+      persisted = set_client_enabled(screen, enabled) && persisted;
     }
     return persisted;
   }
@@ -8095,6 +8270,7 @@ launch_session->exact_target_hold.reset();
       // Cross admission and remove pending as well as established streams on
       // any authority reduction, including reductions that leave other bits.
       if (!effective || (previous->perm & effective) != previous->perm) revoke_paired_client_access(uuid);
+      follow_client_permissions(uuid, effective);
     }
     return updated && persisted;
   }
@@ -8108,6 +8284,11 @@ launch_session->exact_target_hold.reset();
         !authorization_state_ready.load(std::memory_order_acquire)) {
       BOOST_LOG(error) << "Refusing to remove pairing state because durable state is unavailable."sv;
       return false;
+    }
+
+    // Additional screens never outlive the client that registered them.
+    for (const auto &screen : client_screen_uuids(uuid)) {
+      if (!unpair_client(screen)) return false;
     }
 
     bool removed = false;

@@ -121,6 +121,9 @@ namespace crypto {
     bool allow_sleep = false; // Separate administrator opt-in, never inferred from PERM.
     std::optional<std::int64_t> last_seen;
     std::unordered_map<std::string, std::string> config_overrides;
+    // Set for an additional screen of another paired client. See client_screens_policy.h.
+    std::string parent_uuid;
+    int screen_index = 0;
   };
 
   using p_named_cert_t = std::shared_ptr<named_cert_t>;

@@ -1824,6 +1824,7 @@ if(WIN32)
     sunshine_register_component(NAME test_component_client_microphone_level TEST_SOURCE unit/test_client_microphone_level.cpp)
     sunshine_register_component(NAME test_component_video_pause TEST_SOURCE unit/test_video_pause.cpp)
     sunshine_register_component(NAME test_component_client_camera_protocol TEST_SOURCE unit/test_client_camera_protocol.cpp)
+    sunshine_register_component(NAME test_component_client_screens_policy TEST_SOURCE unit/test_client_screens_policy.cpp LINK_LIBRARIES nlohmann_json::nlohmann_json)
     sunshine_register_component(NAME test_component_display_helper_v2_async_dispatcher TEST_SOURCE unit/test_display_helper_v2_async_dispatcher.cpp
         EXTRA_TEST_SOURCES "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_helper_borrow_gate_peer.cpp"
         PRODUCT_SOURCES
