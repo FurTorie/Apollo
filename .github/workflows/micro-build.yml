@@ -2,6 +2,8 @@
 name: Micro - installateur
 
 on:
+  # Lets a build be started by hand when a push did not trigger it.
+  workflow_dispatch:
   push:
     branches:
       - dorian/micro-host
