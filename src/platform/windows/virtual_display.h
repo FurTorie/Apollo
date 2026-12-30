@@ -257,6 +257,8 @@ namespace VDISPLAY {
    * @brief Device of a client's virtual display, even while Windows has it turned off.
    */
   std::optional<std::string> resolveOwnedVirtualDisplayDeviceId(const std::string &stable_id);
+  /// Refresh rate, in millihertz, that this owned display was created with. SudoVDA only.
+  std::optional<std::uint32_t> createdVirtualDisplayRefresh(const std::string &stable_id);
   std::optional<std::string> resolveAnyVirtualDisplayDeviceId();
   bool is_virtual_display_output(const std::string &output_identifier);
   bool is_sunshine_virtual_display_output(const std::string &output_identifier);

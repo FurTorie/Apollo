@@ -389,7 +389,46 @@ namespace nvhttp {
       remote_display_topology::instance().set_physical_baseline(std::move(baseline));
     }
 
+    struct owned_display_mode_t {
+      std::string device_id;
+      std::uint32_t width;
+      std::uint32_t height;
+      std::uint32_t refresh_millihz;
+    };
+
+    /**
+     * @brief Give every client display its own mode back.
+     * @details Windows remembers modes per set of displays. When a display joins, it
+     * can restore what an earlier set used, such as the sizes of two screens swapped.
+     */
+    void restore_owned_display_modes(const std::vector<owned_display_mode_t> &modes) {
+      for (int attempt = 1; attempt <= 3; ++attempt) {
+        const auto devices = display_helper_integration::enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+        bool all_match = devices.has_value();
+        for (const auto &mode : modes) {
+          if (!devices) break;
+          const auto device = std::find_if(devices->begin(), devices->end(), [&mode](const auto &candidate) {
+            return remote_device_id_equals(candidate.m_device_id, mode.device_id);
+          });
+          if (device != devices->end() && device->m_info && device->m_info->m_resolution.m_width == mode.width &&
+              device->m_info->m_resolution.m_height == mode.height &&
+              display_helper_integration::display_refresh_matches(*device, mode.refresh_millihz)) {
+            continue;
+          }
+          all_match = false;
+          const bool applied = display_helper_integration::apply_virtual_display_mode(mode.device_id, mode.width, mode.height, mode.refresh_millihz);
+          BOOST_LOG(info) << "Remote Monitor: Windows changed the mode of a client display; restoring " << mode.width << 'x' << mode.height
+                          << '@' << mode.refresh_millihz / 1000 << ": " << (applied ? "done." : "failed.");
+        }
+        if (all_match) return;
+        std::this_thread::sleep_for(100ms);
+      }
+      // The layout is still usable. The capture check of the new screen decides.
+      BOOST_LOG(warning) << "Remote Monitor: a client display kept another mode.";
+    }
+
     bool apply_remote_monitor_composition(const std::vector<remote_display_topology::node_t> &nodes) {
+      std::vector<owned_display_mode_t> modes;
       display_helper_integration::DisplayTopologyDefinition topology;
       std::optional<std::string> origin_device;
       const auto physical = display_helper_integration::capture_physical_topology();
@@ -412,6 +451,10 @@ namespace nvhttp {
             return false;
           }
           device_id = *resolved;
+          const auto created_refresh = VDISPLAY::createdVirtualDisplayRefresh(node.id);
+          if (created_refresh && node.configured_mode.width > 0 && node.configured_mode.height > 0) {
+            modes.push_back({device_id, static_cast<std::uint32_t>(node.configured_mode.width), static_cast<std::uint32_t>(node.configured_mode.height), *created_refresh});
+          }
         }
         if (!has_device(device_id)) topology.topology.push_back({device_id});
         topology.monitor_positions.emplace(device_id, display_device::Point {node.x, node.y});
@@ -425,9 +468,12 @@ namespace nvhttp {
       first.topology = topology.topology;
       first.primary_device = topology.primary_device ? topology.primary_device : origin_device;
       for (int attempt = 1; attempt <= 3; ++attempt) {
-        if (display_helper_integration::apply_remote_composed_topology(first) &&
-            display_helper_integration::apply_remote_composed_topology(topology)) {
-          return true;
+        // The positions depend on the sizes, so restore the modes in between.
+        if (display_helper_integration::apply_remote_composed_topology(first)) {
+          restore_owned_display_modes(modes);
+          if (display_helper_integration::apply_remote_composed_topology(topology)) {
+            return true;
+          }
         }
         BOOST_LOG(warning) << "Remote Monitor: Windows refused the display layout (attempt " << attempt << "/3).";
         std::this_thread::sleep_for(300ms);
@@ -515,7 +561,15 @@ namespace nvhttp {
           }
           return true;
         },
-        .exact_target_has_current_mode_and_dxgi = remote_monitor_exact_capture_output,
+        .exact_target_has_current_mode_and_dxgi = [](const std::string &client_uuid, const remote_display_topology::mode_t &mode) {
+          // A display that just joined or changed its mode takes a moment to become capturable.
+          const auto deadline = std::chrono::steady_clock::now() + 2s;
+          for (;;) {
+            auto output = remote_monitor_exact_capture_output(client_uuid, mode);
+            if (output || std::chrono::steady_clock::now() >= deadline) return output;
+            std::this_thread::sleep_for(100ms);
+          }
+        },
         .remove_owned_display = [](const std::string &client_uuid) {
           const auto stable_uuid = VDISPLAY::virtualDisplayUuidFromStableId(client_uuid);
           GUID guid {};
@@ -5398,6 +5452,14 @@ namespace nvhttp {
           if (!monitor.ready || monitor.output.empty()) {
             BOOST_LOG(warning) << "Remote Monitor for [" << request_client_identity.name << "] at " << mode << " isn't ready: "
                                << (monitor.error.empty() ? "no capture target" : monitor.error);
+#ifdef _WIN32
+            // Nothing resumes an additional screen that never started. Its display
+            // would stay behind and disturb the next launch.
+            if (monitor.accepted && is_client_screen(request_client_identity.uuid) &&
+                remote_session::release_monitor(request_client_identity.uuid, launch_session->role_generation, "Additional client screen failed to start")) {
+              notify_remote_monitor_released(request_client_identity.uuid, launch_session->role_generation);
+            }
+#endif
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", monitor.conflict ? 409 : monitor.retryable ? 503 : 500);
             tree.put(

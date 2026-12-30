@@ -5208,6 +5208,12 @@ namespace VDISPLAY_SUDOVDA {
     return identity->second.device_id;
   }
 
+  std::optional<std::uint32_t> createdVirtualDisplayRefresh(const std::string &stable_id) {
+    std::lock_guard<std::recursive_mutex> operation_lock(g_virtual_display_operation_mutex);
+    const auto created = g_created_modes.find(VDISPLAY::virtualDisplayUuidFromStableId(stable_id).string());
+    return created == g_created_modes.end() ? std::nullopt : std::make_optional(created->second.refresh_millihz);
+  }
+
   std::optional<std::string> resolveAnyVirtualDisplayDeviceId() {
     auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
     std::optional<std::string> active_match;

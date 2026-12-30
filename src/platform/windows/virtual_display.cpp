@@ -642,6 +642,7 @@ namespace VDISPLAY_SUDOVDA {
     bool allow_any_fallback
   );
   std::optional<std::string> resolveOwnedVirtualDisplayDeviceId(const std::string &stable_id);
+  std::optional<std::uint32_t> createdVirtualDisplayRefresh(const std::string &stable_id);
   std::optional<std::string> resolveAnyVirtualDisplayDeviceId();
   bool is_virtual_display_output(const std::string &output_identifier);
   bool is_virtual_display_selection(const std::string &output_identifier);
@@ -955,6 +956,10 @@ namespace VDISPLAY {
     // The Sunshine driver already resolves inactive displays by their EDID.
     return use_sunshine_driver() ? VDISPLAY_SUNSHINE::resolveActiveVirtualDisplayDeviceIdForStableId(stable_id, {}, {}, false) :
                                    VDISPLAY_SUDOVDA::resolveOwnedVirtualDisplayDeviceId(stable_id);
+  }
+
+  std::optional<std::uint32_t> createdVirtualDisplayRefresh(const std::string &stable_id) {
+    return use_sunshine_driver() ? std::nullopt : VDISPLAY_SUDOVDA::createdVirtualDisplayRefresh(stable_id);
   }
 
   std::optional<std::string> resolveAnyVirtualDisplayDeviceId() {
